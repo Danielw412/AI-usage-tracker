@@ -118,11 +118,13 @@ export function createTokenRefresher(options: TokenRefresherOptions = {}): Token
       child.stderr?.on('data', (chunk: Buffer) => {
         stderr = (stderr + chunk.toString('utf8')).slice(-2000);
       });
+      // Deliberately not unref'd: a refresh in flight is pending work, and the
+      // timer is always cleared when the command ends, so it never holds the
+      // process open for longer than the timeout.
       timer = setTimeout(() => {
         killTree(child);
         finish(false, `timed out after ${Math.round(timeoutMs / 1000)} s`);
       }, timeoutMs);
-      timer.unref?.();
       child.on('error', (error) => finish(false, error.message));
       child.on('close', (code, signal) => {
         if (debugEnabled() && stderr.trim()) log(`CLAUDE_REFRESH_COMMAND stderr: ${redactedTail(stderr)}`);
