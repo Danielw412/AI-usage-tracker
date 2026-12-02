@@ -13,6 +13,7 @@ import {
   type SyncRecord,
   type SyncRecordKind
 } from './sync/protocol.js';
+import type { OutboxRedactor } from './sync/privacy.js';
 import type {
   AccountSummary,
   CloudTask,
@@ -569,22 +570,32 @@ export function createUsageStore(options: UsageStoreOptions) {
     prompt: 'remove-prompt',
     'remove-prompt': 'prompt',
     part: 'remove-part',
-    'remove-part': 'part'
+    'remove-part': 'part',
+    thread: 'remove-thread',
+    'remove-thread': 'thread'
   };
+  /** Applied to every record as it is queued (SYNC_PRIVACY=usage-only). */
+  let redactor: OutboxRedactor | null = null;
 
   /**
    * Queue a record for the central server. A newer record for the same key
    * replaces the pending one and gets a new sequence number, so an upload that
    * was already in flight for the old version cannot acknowledge the new one.
+   * `raw` skips the privacy redactor, for removals that name ids the server
+   * received under an earlier privacy mode.
    */
   function enqueue(
-    kind: SyncRecordKind,
-    key: string,
-    data: unknown,
-    partId: string | null,
-    observedAt: number | null
+    rawKind: SyncRecordKind,
+    rawKey: string,
+    rawData: unknown,
+    rawPartId: string | null,
+    observedAt: number | null,
+    raw = false
   ): void {
     if (!outboxEnabled) return;
+    const { kind, key, data, partId } = redactor && !raw
+      ? redactor({ kind: rawKind, key: rawKey, data: rawData, partId: rawPartId })
+      : { kind: rawKind, key: rawKey, data: rawData, partId: rawPartId };
     const opposite = OPPOSITE[kind];
     if (opposite) deleteOutboxKeyStatement.run(opposite, key);
     if (kind === 'remove-part') {
@@ -644,13 +655,52 @@ export function createUsageStore(options: UsageStoreOptions) {
 
   const insertSnapshotStatement = db.prepare(`
     INSERT OR IGNORE INTO rate_limit_snapshots
-      (observed_at, limit_key, label, used_percent, duration_mins, resets_at, device_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
+      (observed_at, limit_key, label, used_percent, duration_mins, resets_at, device_id, account_key)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
-  function insertSamples(limits: RateLimitWindow[], deviceId: string): number {
+  // ---------------------------------------------------------------------------
+  // Account separation
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Hash of the account signed in on this machine (see accountKeyFor), and
+   * since when. Local quota samples observed after the switch to this account
+   * are tagged with it; quota history only shows the current account's samples
+   * plus untagged ones (stored before accounts were tracked), so switching
+   * accounts does not splice two accounts' quota into one chart.
+   */
+  let accountKey = getMeta('account_key');
+  let accountSince = Number(getMeta('account_since') ?? 0) || 0;
+
+  function setAccount(key: string | null, now = Math.floor(Date.now() / 1000)): boolean {
+    if (!key || key === accountKey) return false;
+    accountKey = key;
+    accountSince = now;
+    setMeta('account_key', key);
+    setMeta('account_since', String(now));
+    // Cached splits were computed from the previous account's samples.
+    db.exec('DELETE FROM window_attribution;');
+    samplesDirty = true;
+    sampleVersion += 1;
+    return true;
+  }
+
+  /** `AND (account_key IS NULL OR account_key = ?)` while an account is known. */
+  function accountFilter(): { sql: string; params: string[] } {
+    return accountKey
+      ? { sql: ' AND (account_key IS NULL OR account_key = ?)', params: [accountKey] }
+      : { sql: '', params: [] };
+  }
+
+  function insertSamples(limits: Array<RateLimitWindow & { accountKey?: string | null }>, deviceId: string): number {
     let inserted = 0;
+    const local = deviceId === localDeviceId;
     for (const limit of limits) {
+      // A rescan of old logs must not claim their samples for today's account.
+      const tag = local
+        ? (accountKey && limit.observedAt >= accountSince ? accountKey : null)
+        : (limit.accountKey ?? null);
       const result = insertSnapshotStatement.run(
         limit.observedAt,
         limit.key,
@@ -658,12 +708,14 @@ export function createUsageStore(options: UsageStoreOptions) {
         limit.usedPercent,
         limit.windowDurationMins,
         limit.resetsAt,
-        deviceId
+        deviceId,
+        tag
       );
       if (Number(result.changes) > 0) {
         inserted += 1;
         samplesDirty = true;
-        enqueue('sample', sampleRecordKey(limit), limit, null, limit.observedAt);
+        const { accountKey: _ignored, ...sample } = limit;
+        enqueue('sample', sampleRecordKey(limit), { ...sample, accountKey: tag }, null, limit.observedAt);
       }
     }
     return inserted;
@@ -681,15 +733,16 @@ export function createUsageStore(options: UsageStoreOptions) {
 
   /** The most recent stored sample for a window key, if any. */
   function getLatestRateLimitSnapshot(key: string): RateLimitWindow | null {
+    const account = accountFilter();
     const row = db.prepare(`
       SELECT limit_key AS key, label, used_percent AS usedPercent,
              duration_mins AS windowDurationMins, resets_at AS resetsAt,
              observed_at AS observedAt
       FROM rate_limit_snapshots
-      WHERE limit_key = ?
+      WHERE limit_key = ?${account.sql}
       ORDER BY observed_at DESC
       LIMIT 1
-    `).get(key) as RateLimitWindow | undefined;
+    `).get(key, ...account.params) as RateLimitWindow | undefined;
     return row ?? null;
   }
 
@@ -709,23 +762,24 @@ export function createUsageStore(options: UsageStoreOptions) {
       ? ` AND limit_key IN (${keys.map(() => '?').join(', ')})`
       : '';
     const keyParams = keys && keys.length > 0 ? keys : [];
+    const account = accountFilter();
     const result = resetAt !== undefined
       ? db.prepare(`
           SELECT limit_key AS key, label, used_percent AS usedPercent,
                  duration_mins AS windowDurationMins, resets_at AS resetsAt,
                  observed_at AS observedAt
           FROM rate_limit_snapshots
-          WHERE duration_mins = ? AND resets_at = ?${keyFilter}
+          WHERE duration_mins = ? AND resets_at = ?${keyFilter}${account.sql}
           ORDER BY observed_at ASC
-        `).all(durationMins, resetAt, ...keyParams)
+        `).all(durationMins, resetAt, ...keyParams, ...account.params)
       : db.prepare(`
           SELECT limit_key AS key, label, used_percent AS usedPercent,
                  duration_mins AS windowDurationMins, resets_at AS resetsAt,
                  observed_at AS observedAt
           FROM rate_limit_snapshots
-          WHERE duration_mins = ? AND observed_at >= ?${keyFilter}
+          WHERE duration_mins = ? AND observed_at >= ?${keyFilter}${account.sql}
           ORDER BY observed_at ASC
-        `).all(durationMins, minObserved, ...keyParams);
+        `).all(durationMins, minObserved, ...keyParams, ...account.params);
     return rows<RateLimitWindow>(result);
   }
 
@@ -1286,6 +1340,17 @@ export function createUsageStore(options: UsageStoreOptions) {
           case 'remove-prompt':
             removePromptRow(record.data.promptId, deviceId);
             break;
+          case 'remove-thread':
+            // A collector withdrawing chat names (it switched to usage-only
+            // sync). Keep them if another device still has parts in the thread.
+            if (Number(db.prepare(`
+              DELETE FROM thread_metadata
+              WHERE thread_id = ?
+                AND NOT EXISTS (SELECT 1 FROM session_parts WHERE thread_id = ? AND device_id <> ?)
+            `).run(record.data.threadId, record.data.threadId, deviceId).changes) > 0) {
+              summariesDirty = true;
+            }
+            break;
         }
       }
       return { acked: records.map((record) => record.seq) };
@@ -1303,6 +1368,84 @@ export function createUsageStore(options: UsageStoreOptions) {
     let queued = 0;
     transaction(() => {
       setMeta('sync_bootstrap_instance', serverInstanceId);
+      for (const entry of localHistory()) {
+        enqueue(entry.kind, entry.key, entry.data, entry.partId, entry.observedAt);
+        queued += 1;
+      }
+    });
+    bootstrapInstance = serverInstanceId;
+    return queued;
+  }
+
+  /**
+   * Everything this device indexed, as sync records, for an offline transfer
+   * (`npm run offline -- export`). Privacy redaction applies as it does to the
+   * outbox. Sequence numbers are only positions in the file.
+   */
+  function exportLocalRecords(redact: OutboxRedactor | null = redactor): SyncRecord[] {
+    const records: SyncRecord[] = [];
+    for (const entry of localHistory()) {
+      const { kind, key, data } = redact
+        ? redact({ kind: entry.kind, key: entry.key, data: entry.data, partId: entry.partId })
+        : entry;
+      records.push({ seq: records.length, kind, key, data });
+    }
+    return records;
+  }
+
+  /**
+   * Switch what this collector uploads. When the mode changed after the
+   * server already received this device's history, the records it holds under
+   * the old ids are withdrawn and everything is sent again under the new mode:
+   * pending uploads are dropped, every part and chat name is removed by its old
+   * id, and the next contact with the server re-exports the full history.
+   */
+  function configureSyncPrivacy(
+    mode: 'full' | 'usage-only',
+    usageOnly: (OutboxRedactor & { partId(value: string): string; threadId(value: string): string }) | null
+  ): { migrated: boolean } {
+    const previous = (getMeta('sync_privacy') ?? 'full') as 'full' | 'usage-only';
+    redactor = mode === 'usage-only' ? usageOnly : null;
+    if (previous === mode) {
+      setMeta('sync_privacy', mode);
+      return { migrated: false };
+    }
+    let migrated = false;
+    transaction(() => {
+      if (outboxEnabled && bootstrapInstance !== null) {
+        // Ids the server knows this device's records by, under the old mode.
+        const oldPart = previous === 'usage-only' && usageOnly ? usageOnly.partId : (id: string) => id;
+        const oldThread = previous === 'usage-only' && usageOnly ? usageOnly.threadId : (id: string) => id;
+        db.exec('DELETE FROM sync_outbox;');
+        for (const row of rows<{ partId: string }>(db.prepare(
+          'SELECT part_id AS partId FROM session_parts WHERE device_id = ?'
+        ).all(localDeviceId))) {
+          const id = oldPart(row.partId);
+          enqueue('remove-part', id, { partId: id }, id, null, true);
+        }
+        for (const row of rows<{ threadId: string }>(db.prepare('SELECT thread_id AS threadId FROM thread_metadata').all())) {
+          const id = oldThread(row.threadId);
+          enqueue('remove-thread', id, { threadId: id }, null, null, true);
+        }
+        db.prepare('DELETE FROM dashboard_meta WHERE key = ?').run('sync_bootstrap_instance');
+        migrated = true;
+      }
+      setMeta('sync_privacy', mode);
+    });
+    if (migrated) bootstrapInstance = null;
+    return { migrated };
+  }
+
+  interface HistoryEntry {
+    kind: SyncRecordKind;
+    key: string;
+    data: unknown;
+    partId: string | null;
+    observedAt: number | null;
+  }
+
+  function* localHistory(): Generator<HistoryEntry> {
+    {
       const partRows = rows<Omit<SyncPartData, 'models'> & { modelsJson: string }>(db.prepare(`
         SELECT part_id AS partId, thread_id AS threadId, part_kind AS partKind, source_file AS sourceFile,
                title, project_path AS projectPath, started_at AS startedAt, updated_at AS updatedAt,
@@ -1316,43 +1459,42 @@ export function createUsageStore(options: UsageStoreOptions) {
         FROM session_parts WHERE device_id = ?
       `).all(localDeviceId));
       for (const { modelsJson, ...row } of partRows) {
-        enqueue('part', row.partId, { ...row, models: JSON.parse(modelsJson) as string[] }, row.partId, null);
-        queued += 1;
+        yield { kind: 'part', key: row.partId, data: { ...row, models: JSON.parse(modelsJson) as string[] }, partId: row.partId, observedAt: null };
       }
-      for (const row of rows<EventRow>(db.prepare(`
-        SELECT ${EVENT_COLUMNS} FROM session_part_token_events WHERE device_id = ? ORDER BY observed_at ASC
-      `).all(localDeviceId))) {
-        const { eventKey, deviceId: _deviceId, ...rest } = row;
-        enqueue('event', eventKey, { eventId: eventKey, ...rest } satisfies SyncEventData, row.partId, row.observedAt);
-        queued += 1;
-      }
-      for (const row of rows<PromptRow>(db.prepare(`
-        SELECT ${PROMPT_COLUMNS} FROM prompt_metrics WHERE device_id = ?
-      `).all(localDeviceId))) {
-        enqueue('prompt', row.promptId, promptFromRow(row), row.partId, null);
-        queued += 1;
-      }
-      for (const row of rows<MetadataRow>(db.prepare(`
-        SELECT thread_id AS threadId, display_name AS displayName, preview, updated_at AS updatedAt,
-               source, source_label AS sourceLabel, model, reasoning_effort AS reasoningEffort,
-               git_branch AS gitBranch, project_name AS projectName, archived
-        FROM thread_metadata
-      `).all())) {
-        enqueue('thread', row.threadId, { ...row, archived: row.archived === 1 }, null, null);
-        queued += 1;
-      }
-      for (const row of rows<RateLimitWindow>(db.prepare(`
-        SELECT limit_key AS key, label, used_percent AS usedPercent, duration_mins AS windowDurationMins,
-               resets_at AS resetsAt, observed_at AS observedAt
-        FROM rate_limit_snapshots WHERE device_id IS NULL OR device_id = ?
-        ORDER BY observed_at ASC
-      `).all(localDeviceId))) {
-        enqueue('sample', sampleRecordKey(row), row, null, row.observedAt);
-        queued += 1;
-      }
-    });
-    bootstrapInstance = serverInstanceId;
-    return queued;
+    }
+    for (const row of rows<EventRow>(db.prepare(`
+      SELECT ${EVENT_COLUMNS} FROM session_part_token_events WHERE device_id = ? ORDER BY observed_at ASC
+    `).all(localDeviceId))) {
+      const { eventKey, deviceId: _deviceId, ...rest } = row;
+      yield {
+        kind: 'event',
+        key: eventKey,
+        data: { eventId: eventKey, ...rest } satisfies SyncEventData,
+        partId: row.partId,
+        observedAt: row.observedAt
+      };
+    }
+    for (const row of rows<PromptRow>(db.prepare(`
+      SELECT ${PROMPT_COLUMNS} FROM prompt_metrics WHERE device_id = ?
+    `).all(localDeviceId))) {
+      yield { kind: 'prompt', key: row.promptId, data: promptFromRow(row), partId: row.partId, observedAt: null };
+    }
+    for (const row of rows<MetadataRow>(db.prepare(`
+      SELECT thread_id AS threadId, display_name AS displayName, preview, updated_at AS updatedAt,
+             source, source_label AS sourceLabel, model, reasoning_effort AS reasoningEffort,
+             git_branch AS gitBranch, project_name AS projectName, archived
+      FROM thread_metadata
+    `).all())) {
+      yield { kind: 'thread', key: row.threadId, data: { ...row, archived: row.archived === 1 }, partId: null, observedAt: null };
+    }
+    for (const row of rows<RateLimitWindow>(db.prepare(`
+      SELECT limit_key AS key, label, used_percent AS usedPercent, duration_mins AS windowDurationMins,
+             resets_at AS resetsAt, observed_at AS observedAt, account_key AS accountKey
+      FROM rate_limit_snapshots WHERE device_id IS NULL OR device_id = ?
+      ORDER BY observed_at ASC
+    `).all(localDeviceId))) {
+      yield { kind: 'sample', key: sampleRecordKey(row), data: row, partId: null, observedAt: row.observedAt };
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -1975,6 +2117,8 @@ export function createUsageStore(options: UsageStoreOptions) {
     outboxEnabled,
     getMeta,
     setMeta,
+    setAccount,
+    currentAccount: () => accountKey,
     insertRateLimitSnapshot,
     insertRateLimitSnapshots,
     getLatestRateLimitSnapshot,
@@ -1994,6 +2138,8 @@ export function createUsageStore(options: UsageStoreOptions) {
     outboxStats,
     onOutboxChange,
     exportAllToOutbox,
+    exportLocalRecords,
+    configureSyncPrivacy,
     exportedToInstance: () => bootstrapInstance,
     eventVersion: () => eventVersion,
     sampleVersion: () => sampleVersion,

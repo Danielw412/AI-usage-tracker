@@ -399,6 +399,9 @@ export function ensureSchema(db: DatabaseSync, options: SchemaOptions): { migrat
   ensureColumn(db, 'thread_metadata', 'project_name', 'TEXT');
   ensureColumn(db, 'thread_metadata', 'archived', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'rate_limit_snapshots', 'device_id', 'TEXT');
+  // Hash of the signed-in account a sample belongs to; NULL when unknown
+  // (samples stored before accounts were tracked, or from an older collector).
+  ensureColumn(db, 'rate_limit_snapshots', 'account_key', 'TEXT');
 
   if (getMeta(db, 'schema_version') === SCHEMA_VERSION) {
     db.exec(SYNC_TABLES);

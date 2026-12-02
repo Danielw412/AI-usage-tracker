@@ -28,7 +28,8 @@ export type SyncRecordKind =
   | 'sample'
   | 'remove-part'
   | 'remove-event'
-  | 'remove-prompt';
+  | 'remove-prompt'
+  | 'remove-thread';
 
 export const SYNC_RECORD_KINDS: SyncRecordKind[] = [
   'event',
@@ -38,7 +39,8 @@ export const SYNC_RECORD_KINDS: SyncRecordKind[] = [
   'sample',
   'remove-part',
   'remove-event',
-  'remove-prompt'
+  'remove-prompt',
+  'remove-thread'
 ];
 
 /** One API response's token usage, timestamped by the original log. */
@@ -75,7 +77,8 @@ export interface SyncPartData extends TokenUsage {
 
 export type SyncPromptData = PromptMetric & { partId: string };
 export type SyncThreadData = ThreadMetadataInput;
-export type SyncSampleData = RateLimitWindow;
+/** `accountKey`: hash of the account the sample belongs to; absent from older collectors. */
+export type SyncSampleData = RateLimitWindow & { accountKey?: string | null };
 
 export interface SyncRemovalData {
   partId?: string;
@@ -124,6 +127,8 @@ export interface ProviderSyncStatus {
 export interface CollectorStatusReport {
   role: TrackerRole;
   version: string;
+  /** SYNC_PRIVACY on the collector; absent from older collectors, which send everything. */
+  privacy?: 'full' | 'usage-only';
   /** Collector clock, unix seconds, when the report was built. */
   now: number;
   watching: boolean;
@@ -339,7 +344,8 @@ function parseSample(data: Json, now: number): SyncSampleData {
     usedPercent,
     windowDurationMins: count(data, 'windowDurationMins'),
     resetsAt: timestamp(data, 'resetsAt', now + 30 * 86_400),
-    observedAt: timestamp(data, 'observedAt', now)
+    observedAt: timestamp(data, 'observedAt', now),
+    accountKey: optStr(data, 'accountKey', 100)
   };
 }
 
@@ -351,7 +357,8 @@ export type ParsedSyncRecord =
   | { seq: number; kind: 'sample'; data: SyncSampleData }
   | { seq: number; kind: 'remove-part'; data: { partId: string } }
   | { seq: number; kind: 'remove-event'; data: { eventId: string } }
-  | { seq: number; kind: 'remove-prompt'; data: { promptId: string } };
+  | { seq: number; kind: 'remove-prompt'; data: { promptId: string } }
+  | { seq: number; kind: 'remove-thread'; data: { threadId: string } };
 
 /**
  * Validate one uploaded record. Returns an error string instead of throwing so
@@ -385,6 +392,8 @@ export function parseSyncRecord(raw: unknown, nowSeconds = Math.floor(Date.now()
         return { seq, kind: 'remove-event', data: { eventId: key } };
       case 'remove-prompt':
         return { seq, kind: 'remove-prompt', data: { promptId: key } };
+      case 'remove-thread':
+        return { seq, kind: 'remove-thread', data: { threadId: key } };
     }
   } catch (error) {
     return error instanceof Invalid ? error.message : `invalid record: ${(error as Error).message}`;

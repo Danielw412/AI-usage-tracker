@@ -41,3 +41,29 @@ test('roles, device identity, and sync settings come from the environment', () =
     removeDir(directory);
   }
 });
+
+test('network settings default to loopback and reject a malformed PORT', () => {
+  const directory = tempDir('config-network');
+  try {
+    const defaults = loadTrackerConfig({ DATA_DIR: directory });
+    assert.deepEqual(defaults.network, { port: 8893, host: '127.0.0.1', allowedHosts: [] });
+    const custom = loadTrackerConfig({ DATA_DIR: directory, PORT: '18893', HOST: ' 100.87.157.44 ', ALLOWED_HOSTS: 'dash.example.com' });
+    assert.deepEqual(custom.network, { port: 18893, host: '100.87.157.44', allowedHosts: ['dash.example.com'] });
+    for (const port of ['0', '65536', '88a', '-1', '8893.5']) {
+      assert.throws(() => loadTrackerConfig({ DATA_DIR: directory, PORT: port }), /PORT/, `PORT=${port}`);
+    }
+  } finally {
+    removeDir(directory);
+  }
+});
+
+test('sync privacy is full unless usage-only is asked for', () => {
+  const directory = tempDir('config-privacy');
+  try {
+    assert.equal(loadTrackerConfig({ DATA_DIR: directory }).sync.privacy, 'full');
+    assert.equal(loadTrackerConfig({ DATA_DIR: directory, SYNC_PRIVACY: 'Usage-Only' }).sync.privacy, 'usage-only');
+    assert.throws(() => loadTrackerConfig({ DATA_DIR: directory, SYNC_PRIVACY: 'private' }), /SYNC_PRIVACY/);
+  } finally {
+    removeDir(directory);
+  }
+});

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { parseAllowedHosts } from './security.js';
 import type { TrackerRole } from './types.js';
 
 export type { TrackerRole };
@@ -34,6 +35,23 @@ export interface SyncSettings {
   maxBackoffMs: number;
   /** A collector silent for longer than this no longer holds history provisional. */
   retireAfterDays: number;
+  /**
+   * What a collector uploads. `full` sends prompts, chat names, and project
+   * paths so the central dashboard can show them; `usage-only` sends token and
+   * quota numbers with opaque ids and nothing a person typed or named.
+   */
+  privacy: SyncPrivacy;
+}
+
+export type SyncPrivacy = 'full' | 'usage-only';
+export const SYNC_PRIVACY_MODES: SyncPrivacy[] = ['full', 'usage-only'];
+
+export interface NetworkSettings {
+  port: number;
+  /** HOST as configured; loopback unless set. */
+  host: string;
+  /** Extra Host names the dashboard answers to (see server/security.ts). */
+  allowedHosts: string[];
 }
 
 export interface TrackerConfig {
@@ -49,6 +67,7 @@ export interface TrackerConfig {
   watchSessions: boolean;
   /** Poll account-level quota, account details, and cloud tasks. */
   quotaPolling: boolean;
+  network: NetworkSettings;
   sync: SyncSettings;
 }
 
@@ -115,6 +134,24 @@ function normalizeUrl(value: string | undefined): string | null {
   return url.toString().replace(/\/+$/, '');
 }
 
+function parsePort(value: string | undefined): number {
+  const trimmed = value?.trim();
+  if (!trimmed) return 8893;
+  const port = Number(trimmed);
+  if (!/^\d+$/.test(trimmed) || !Number.isInteger(port) || port < 1 || port > 65_535) {
+    throw new ConfigError(`PORT must be a whole number from 1 to 65535 (got "${trimmed}").`);
+  }
+  return port;
+}
+
+function parsePrivacy(value: string | undefined): SyncPrivacy {
+  const trimmed = (value ?? '').trim().toLowerCase() || 'full';
+  if (!SYNC_PRIVACY_MODES.includes(trimmed as SyncPrivacy)) {
+    throw new ConfigError(`SYNC_PRIVACY must be full or usage-only (got "${value}").`);
+  }
+  return trimmed as SyncPrivacy;
+}
+
 /**
  * Read the role, device identity, and sync settings from the environment. The
  * device id defaults to the hostname and is remembered in `<data>/device.json`,
@@ -167,6 +204,11 @@ export function loadTrackerConfig(env: NodeJS.ProcessEnv = process.env): Tracker
     dataDir,
     watchSessions: flagEnv(env, 'WATCH_SESSIONS', true),
     quotaPolling: flagEnv(env, 'QUOTA_POLLING', role !== 'collector'),
+    network: {
+      port: parsePort(env.PORT),
+      host: env.HOST?.trim() || '127.0.0.1',
+      allowedHosts: parseAllowedHosts(env.ALLOWED_HOSTS)
+    },
     sync: {
       centralUrl,
       secret,
@@ -174,7 +216,8 @@ export function loadTrackerConfig(env: NodeJS.ProcessEnv = process.env): Tracker
       debounceMs: numberEnv(env, 'SYNC_DEBOUNCE_MS', 2_500),
       heartbeatMs: numberEnv(env, 'SYNC_HEARTBEAT_MS', 90_000),
       maxBackoffMs: numberEnv(env, 'SYNC_MAX_BACKOFF_MS', 300_000),
-      retireAfterDays: numberEnv(env, 'SYNC_DEVICE_RETIRE_DAYS', 30)
+      retireAfterDays: numberEnv(env, 'SYNC_DEVICE_RETIRE_DAYS', 30),
+      privacy: parsePrivacy(env.SYNC_PRIVACY)
     }
   };
 }

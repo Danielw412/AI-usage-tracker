@@ -52,8 +52,9 @@ WorkingDirectory=$project_dir
 # ~/.local/bin so the tracker can launch codex.
 Environment=PATH=$(dirname "$node_bin"):$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=$node_bin $project_dir/dist-server/index.js
-# Always restart: at boot the tracker exits if its HOST address (for example
-# the Tailscale IP) is not up yet, and comes back once it is.
+# Always restart after a crash. A HOST address that is not up yet at boot (the
+# Tailscale IP) does not need a restart: the tracker serves loopback and binds
+# that address in the background once it appears.
 Restart=always
 RestartSec=10
 # Stop cleanly: the tracker commits every write before it acknowledges anything.
