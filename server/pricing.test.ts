@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { estimateUsageCost } from './pricing.js';
+import { estimateUsageCost, findPricing } from './pricing.js';
 import type { TokenUsage } from './types.js';
 
 const sampleUsage: TokenUsage = {
@@ -128,4 +128,34 @@ test('preserves long-context multipliers with a post-cut rate', () => {
     estimateUsageCost('gpt-5.6-terra', usage, unixTimestamp('2026-07-31T00:00:00Z')),
     19.2
   );
+});
+
+test('only dated snapshots inherit an alias price', () => {
+  // Both snapshot spellings resolve to the model they extend.
+  assert.equal(findPricing('claude-sonnet-4-5-20991231')?.id, 'claude-sonnet-4-5');
+  assert.equal(findPricing('gpt-5.4-2026-03-05')?.id, 'gpt-5.4');
+  assert.equal(findPricing('GPT-5.4-2026-03-05[1m]')?.id, 'gpt-5.4');
+
+  // Any other suffix is a different model and must not borrow a price.
+  assert.equal(findPricing('gpt-5.6-mini'), null);
+  assert.equal(findPricing('gpt-5.4-pro'), null);
+  assert.equal(findPricing('claude-opus-5-9'), null);
+  assert.equal(findPricing('claude-sonnet-4-5-2025'), null);
+
+  // Newer point releases have their own entries rather than inheriting the older price.
+  assert.equal(findPricing('claude-opus-5-5')?.id, 'claude-opus-5-5');
+  assert.equal(findPricing('claude-fable-5-2')?.id, 'claude-fable-5-2');
+  assert.equal(findPricing('claude-sonnet-5-5')?.id, 'claude-sonnet-5-5');
+  assert.equal(findPricing('claude-haiku-5-5')?.id, 'claude-haiku-5-5');
+});
+
+test('prices Claude Opus 5.5 at its own rates', () => {
+  const usage: TokenUsage = {
+    inputTokens: 1_000_000,
+    cachedInputTokens: 0,
+    outputTokens: 1_000_000,
+    reasoningOutputTokens: 0,
+    totalTokens: 2_000_000
+  };
+  assert.equal(estimateUsageCost('claude-opus-5-5', usage), 24);
 });

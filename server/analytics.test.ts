@@ -152,3 +152,62 @@ test('bank histories cluster reset times that differ by a few seconds', () => {
   assert.equal(banks.get(10_075)?.length, 5);
   assert.ok(banks.get(10_075)?.every((sample) => sample.resetsAt === 10_075));
 });
+
+function withNow<T>(seconds: number, work: () => T): T {
+  const originalNow = Date.now;
+  Date.now = () => seconds * 1000;
+  try {
+    return work();
+  } finally {
+    Date.now = originalNow;
+  }
+}
+
+/** Twelve samples over the last 66 minutes, climbing 6 points an hour. */
+function steadyClimb(now: number, resetsAt: number): RateLimitWindow[] {
+  return Array.from({ length: 12 }, (_, index) => point(now - (11 - index) * 360, 20 + index * 0.6, resetsAt));
+}
+
+test('projection extrapolates a well-sampled, fresh window', () => {
+  withNow(10_000, () => {
+    const history = steadyClimb(10_000, 16_000);
+    const projection = calculateProjection(history.at(-1)!, history);
+    assert.notEqual(projection.confidence, 'low');
+    assert.ok(projection.projectedPercentAtReset !== null);
+  });
+});
+
+test('projection does not extrapolate a stale reading', () => {
+  const history = steadyClimb(10_000, 30_000);
+  const projection = withNow(10_000 + 16 * 60, () => calculateProjection(history.at(-1)!, history));
+  assert.equal(projection.confidence, 'unavailable');
+  assert.equal(projection.projectedPercentAtReset, null);
+  assert.equal(projection.projectedExhaustionAt, null);
+});
+
+test('projection does not extrapolate a window whose reset already passed', () => {
+  const history = steadyClimb(10_000, 10_060);
+  const projection = withNow(10_100, () => calculateProjection(history.at(-1)!, history));
+  assert.equal(projection.confidence, 'unavailable');
+  assert.equal(projection.projectedPercentAtReset, null);
+});
+
+test('projection keeps the burn rate but not the extrapolation when confidence is low', () => {
+  withNow(10_000, () => {
+    const history = [point(9_400, 10), point(9_700, 11), point(10_000, 12)];
+    const projection = calculateProjection(history.at(-1)!, history);
+    assert.equal(projection.confidence, 'low');
+    assert.ok((projection.percentPerHour ?? 0) > 0);
+    assert.equal(projection.projectedPercentAtReset, null);
+    assert.equal(projection.projectedExhaustionAt, null);
+  });
+});
+
+test('projection needs at least three samples to extrapolate', () => {
+  withNow(10_000, () => {
+    const history = [point(8_000, 10), point(10_000, 30)];
+    const projection = calculateProjection(history.at(-1)!, history);
+    assert.equal(projection.samplesUsed, 2);
+    assert.equal(projection.projectedPercentAtReset, null);
+  });
+});
