@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import readline from 'node:readline';
+import { resolveCodexCommand } from './binary.js';
 import { readLocalThreadMetadata } from './localThreadMetadata.js';
 
 interface PendingRequest {
@@ -58,7 +59,7 @@ export class AppServerClient extends EventEmitter {
   }
 
   private async startInternal(): Promise<void> {
-    const binary = process.env.CODEX_BIN || 'codex';
+    const { command: binary, shell } = resolveCodexCommand();
     const args = ['app-server', '--listen', 'stdio://'];
     this.lastError = null;
 
@@ -67,7 +68,7 @@ export class AppServerClient extends EventEmitter {
       child = spawn(binary, args, {
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
-        shell: process.platform === 'win32'
+        shell
       });
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;

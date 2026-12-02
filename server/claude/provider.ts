@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { credentialsExpired, readClaudeCredentials } from './credentials.js';
+import { readClaudeCredentialStatus } from './credentials.js';
 import { readClaudeConfigJson, readLiveClaudeSessions, readStatuslineSamples } from './localState.js';
 import {
   CLAUDE_FIVE_HOUR_KEY,
@@ -11,7 +11,9 @@ import {
   type ClaudeUsageSnapshot
 } from './normalize.js';
 import { claudeLegacyPartId, claudeSessionSource } from './sessionLogs.js';
+import { claudeSignInMessage, createTokenRefresher } from './tokenRefresh.js';
 import { ClaudeUsageError, fetchClaudeUsage } from './usageApi.js';
+import { accountKeyFor, claudeAccountId } from '../accounts.js';
 import { createUsageStore, type UsageStore } from '../db.js';
 import { buildProviderOverview } from '../overview.js';
 import {
@@ -34,6 +36,11 @@ export interface ClaudeProviderConfig {
   /** Role, device, and polling switches; single-machine defaults when omitted. */
   runtime?: ProviderRuntime;
   store?: UsageStore;
+  /**
+   * Opt-in command that makes Claude Code renew an expired sign-in; defaults
+   * to `CLAUDE_REFRESH_COMMAND`. Unset or blank keeps the feature off.
+   */
+  refreshCommand?: string | null;
 }
 
 const HISTORY_KEYS = { fiveHour: [CLAUDE_FIVE_HOUR_KEY], sevenDay: [CLAUDE_SEVEN_DAY_KEY] };
@@ -89,6 +96,9 @@ export function createClaudeProvider(config: ClaudeProviderConfig): Provider {
   let backoffUntil = 0;
   let backoffMs = MIN_BACKOFF_MS;
   let usageRefreshInProgress: Promise<void> | null = null;
+  const tokenRefresher = createTokenRefresher({
+    command: config.refreshCommand ?? process.env.CLAUDE_REFRESH_COMMAND
+  });
   const timers: NodeJS.Timeout[] = [];
   let started = false;
 
@@ -128,22 +138,25 @@ export function createClaudeProvider(config: ClaudeProviderConfig): Provider {
     if (usageRefreshInProgress) return usageRefreshInProgress;
     usageRefreshInProgress = (async () => {
       const configJson = await readClaudeConfigJson();
+      // Tag quota samples with the signed-in account, so a switch starts a separate history.
+      store.setAccount(accountKeyFor('claude', claudeAccountId(configJson)));
       // Samples Claude Code already wrote locally cost nothing to read, so
       // collectors forward them too; only the endpoint poll is account-wide.
       await ingestLocalSamples(configJson);
       if (!runtime.pollAccount) return;
 
-      const credentials = await readClaudeCredentials();
-      account = normalizeClaudeAccount(configJson, credentials?.subscriptionType ?? null);
+      let status = await readClaudeCredentialStatus();
+      // Only an expired token can be renewed unattended; signed-out needs a person.
+      if (status.state === 'expired' && tokenRefresher.enabled) {
+        const outcome = await tokenRefresher.maybeRefresh(status.state);
+        if (outcome.status === 'ran') status = await readClaudeCredentialStatus();
+      }
+      account = normalizeClaudeAccount(configJson, status.credentials?.subscriptionType ?? null);
+      if (status.credentials) authType = status.credentials.source === 'env' ? 'token' : 'claude.ai';
+      const credentials = status.state === 'ok' ? status.credentials : null;
       if (!credentials) {
         connected = false;
-        connectionError = 'Claude Code sign-in not found. Run `claude` and sign in, then refresh.';
-        return;
-      }
-      authType = credentials.source === 'env' ? 'token' : 'claude.ai';
-      if (credentialsExpired(credentials)) {
-        connected = false;
-        connectionError = 'Claude Code sign-in token has expired. Open Claude Code to refresh it.';
+        connectionError = claudeSignInMessage(status, tokenRefresher);
         return;
       }
       const now = Date.now();
