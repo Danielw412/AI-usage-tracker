@@ -371,7 +371,7 @@ ai-usage-tracker/
 │  ├─ styles.css                Design tokens, layout, and components
 │  └─ types.ts                  Mirror of the server types
 ├─ .env.example
-├─ LICENSE                     The Unlicense (public domain)
+├─ LICENSE                     MIT License
 ├─ SECURITY.md                 What is exposed, what is protected, how to report a problem
 ├─ package.json
 └─ vite.config.ts
@@ -600,4 +600,4 @@ Node 22 may print an experimental warning for its built-in SQLite module. The da
 
 ## License
 
-Released into the public domain under [the Unlicense](LICENSE): use, copy, modify, and redistribute it for any purpose, with no attribution needed. Pull requests are welcome.
+Released under the [MIT License](LICENSE): use, copy, modify, and redistribute it for any purpose, as long as the copyright and license notice stay with it. Pull requests are welcome.
