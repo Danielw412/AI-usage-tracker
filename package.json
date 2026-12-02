@@ -8,7 +8,8 @@
     "build": "tsc -p tsconfig.server.json && vite build",
     "start": "node dist-server/index.js",
     "test": "tsx --test server/tests.ts",
-    "typecheck": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit"
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit",
+    "offline": "node dist-server/offline.js"
   },
   "dependencies": {
     "dotenv": "^17.2.2",
@@ -32,5 +33,6 @@
   "description": "Local AI usage tracker for Codex and Claude Code quota windows, token history, API-equivalent cost, and model efficiency.",
   "engines": {
     "node": ">=22.5.0"
-  }
+  },
+  "license": "MIT"
 }

@@ -117,3 +117,72 @@ test('keeps plugin mentions readable in cleaned prompts', () => {
     '@Chrome Go through my Gmail'
   );
 });
+
+function writeRollout(records: unknown[]): { file: string; cleanup: () => void } {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-dashboard-session-'));
+  const file = path.join(directory, 'rollout.jsonl');
+  fs.writeFileSync(file, `${records.map((record) => JSON.stringify(record)).join('\n')}\n`);
+  return { file, cleanup: () => fs.rmSync(directory, { recursive: true, force: true }) };
+}
+
+function turn(turnId: string, second: number, text: string): unknown[] {
+  const at = (offset: number) => new Date(Date.UTC(2026, 10, 27, 1, 0, second + offset)).toISOString();
+  return [
+    { timestamp: at(0), type: 'event_msg', payload: { type: 'task_started', turn_id: turnId } },
+    { timestamp: at(0), type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] } },
+    {
+      timestamp: at(0),
+      type: 'event_msg',
+      payload: { type: 'item_completed', item: { type: 'UserMessage', content: [{ type: 'text', text }] } }
+    },
+    {
+      timestamp: at(1),
+      type: 'event_msg',
+      payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } } }
+    },
+    { timestamp: at(2), type: 'event_msg', payload: { type: 'task_complete', duration_ms: 2_000 } }
+  ];
+}
+
+test('counts a prompt repeated in a later turn, but not its duplicate copy in the same turn', async () => {
+  const { file, cleanup } = writeRollout([
+    { timestamp: '2026-11-27T01:00:00.000Z', type: 'session_meta', payload: { id: 'thread-repeat', cwd: 'C:/repo' } },
+    { timestamp: '2026-11-27T01:00:00.000Z', type: 'turn_context', payload: { model: 'gpt-5.6-sol' } },
+    ...turn('turn-1', 1, 'Fix the tests'),
+    ...turn('turn-2', 10, 'continue'),
+    ...turn('turn-3', 20, 'continue')
+  ]);
+  try {
+    const parsed = await parseSessionFile(file);
+    assert.ok(parsed);
+    assert.deepEqual(parsed.prompts.map((prompt) => prompt.prompt), ['Fix the tests', 'continue', 'continue']);
+    assert.equal(parsed.summary.userMessageCount, 3);
+    assert.deepEqual(parsed.prompts.map((prompt) => prompt.totalTokens), [15, 15, 15]);
+  } finally {
+    cleanup();
+  }
+});
+
+test('keeps quota samples from records that carry no token usage', async () => {
+  const rateLimits = {
+    limit_id: 'codex',
+    primary: { used_percent: 12, window_minutes: 300, resets_at: 1_795_000_000 },
+    secondary: { used_percent: 40, window_minutes: 10_080, resets_at: 1_795_500_000 }
+  };
+  const { file, cleanup } = writeRollout([
+    { timestamp: '2026-11-27T01:00:00.000Z', type: 'session_meta', payload: { id: 'thread-limits', cwd: 'C:/repo' } },
+    // The first token_count of a session has no usage yet, only the quota state.
+    { timestamp: '2026-11-27T01:00:01.000Z', type: 'event_msg', payload: { type: 'token_count', info: null, rate_limits: rateLimits } },
+    ...turn('turn-1', 2, 'Fix the tests')
+  ]);
+  try {
+    const parsed = await parseSessionFile(file);
+    assert.ok(parsed);
+    assert.deepEqual(
+      parsed.limits.map((limit) => [limit.windowDurationMins, limit.usedPercent, limit.observedAt]),
+      [[300, 12, Date.parse('2026-11-27T01:00:01Z') / 1000], [10_080, 40, Date.parse('2026-11-27T01:00:01Z') / 1000]]
+    );
+  } finally {
+    cleanup();
+  }
+});

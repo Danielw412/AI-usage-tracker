@@ -19,7 +19,8 @@ import {
   type ProviderRuntime
 } from '../providers.js';
 import { createSessionScanner } from '../sessionScan.js';
-import { codexPartId, codexSessionSource } from '../sessionLogs.js';
+import { codexHomeDirectory, codexPartId, codexSessionSource } from '../sessionLogs.js';
+import { accountKeyFor, readCodexAccountId } from '../accounts.js';
 import type { CloudTaskStatus, DashboardOverview, RateLimitWindow } from '../types.js';
 import { listWindows, windowDetail } from '../windows.js';
 
@@ -214,6 +215,7 @@ export function createCodexProvider(config: CodexProviderConfig): Provider {
         const accountResult = await codex.request('account/read', { refreshToken: false });
         accountState = normalizeAccount(accountResult);
 
+        noteAccount();
         const rateResult = await codex.request('account/rateLimits/read');
         const normalized = normalizeRateLimits(rateResult);
         if (normalized.length > 0) {
@@ -255,6 +257,13 @@ export function createCodexProvider(config: CodexProviderConfig): Provider {
     return refreshInProgress;
   }
 
+  /** Tag quota samples with the signed-in account, so a switch starts a separate history. */
+  function noteAccount(): void {
+    if (store.setAccount(accountKeyFor('codex', readCodexAccountId(codexHomeDirectory())))) {
+      if (debugEnabled()) console.log('Codex account changed; quota history now follows the new account.');
+    }
+  }
+
   function refreshLocalMetadata(): void {
     lastLocalMetadataRefresh = Date.now();
     try {
@@ -267,6 +276,7 @@ export function createCodexProvider(config: CodexProviderConfig): Provider {
 
   async function refreshSessions(): Promise<void> {
     try {
+      noteAccount();
       await scanner.fullScan();
     } catch (error) {
       console.warn('Codex session scan failed:', (error as Error).message);

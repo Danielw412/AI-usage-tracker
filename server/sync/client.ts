@@ -26,6 +26,8 @@ export interface SyncClientOptions {
   installId: string;
   role?: TrackerRole;
   version: string;
+  /** Reported to the server so its device list shows what this collector shares. */
+  privacy?: 'full' | 'usage-only';
   sources: SyncSource[];
   batchSize: number;
   debounceMs: number;
@@ -155,6 +157,7 @@ export function createSyncClient(options: SyncClientOptions) {
     return {
       role: options.role ?? 'collector',
       version: options.version,
+      privacy: options.privacy ?? 'full',
       now: seconds(),
       watching: options.watching?.() ?? false,
       lastError: consecutiveFailures > 0 ? lastError : null,

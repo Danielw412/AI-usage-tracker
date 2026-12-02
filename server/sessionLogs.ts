@@ -253,9 +253,10 @@ interface PromptAccumulator extends PromptMetric {
 type SerializedPrompt = Omit<PromptAccumulator, 'modelTokens'> & { modelTokens: Array<[string, number]> };
 
 /** Bump when parsing changes so every rollout is indexed again. */
-// Re-index existing rollouts so GPT-6.1 Sol costs and prompts are refreshed,
-// including the corrected records collectors send to the central server.
-export const CODEX_PARSER_VERSION = '8';
+// Re-index existing rollouts so prompts repeated in a later turn and quota
+// samples logged without token usage are picked up, and dated-snapshot-only
+// pricing is applied; collectors send the corrected records to the server.
+export const CODEX_PARSER_VERSION = '9';
 
 /** Everything needed to continue parsing a rollout after its last complete line. */
 interface CodexParserState {
@@ -489,6 +490,10 @@ export class CodexRolloutParser implements ResumableParser {
       this.currentTurnId = typeof payload.turn_id === 'string' ? payload.turn_id : this.currentTurnId;
       this.currentTaskStartedAt = parseTimestamp(payload.started_at) ?? timestamp;
       this.promptsInCurrentTurn = 0;
+      // Codex logs each prompt twice within its turn (a response item and an
+      // item/event record). Only those copies are duplicates: the same text sent
+      // again in a later turn ("continue", "yes") is a new prompt.
+      this.seenUserMessages.clear();
     }
 
     const rawUserMessage = extractRawUserMessage(record);
@@ -537,10 +542,13 @@ export class CodexRolloutParser implements ResumableParser {
       if (model.toLowerCase() === AUTO_REVIEW_MODEL) this.partKind = 'reviewer';
     }
 
+    const observedAt = timestamp ?? this.updatedAt ?? Math.floor(Date.now() / 1000);
+    // Quota updates also arrive on records without new token usage (the first
+    // token_count of a session, or one logged after a rate-limit change).
+    this.limits.push(...extractRateLimitWindows(record, observedAt));
+
     const usage = findIncrementalUsage(record);
     if (usage) {
-      const observedAt = timestamp ?? this.updatedAt ?? Math.floor(Date.now() / 1000);
-      this.limits.push(...extractRateLimitWindows(record, observedAt));
       const cost = estimateUsageCost(this.currentModel, usage, observedAt);
       // The rollout name, line, and time identify this response on any device.
       const eventKey = crypto

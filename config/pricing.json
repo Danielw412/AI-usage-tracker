@@ -1,5 +1,5 @@
 {
-  "updatedAt": "2026-09-29",
+  "updatedAt": "2026-12-01",
   "currency": "USD",
   "models": [
     {
@@ -124,6 +124,16 @@
       "outputPerMillion": 10
     },
     {
+      "id": "claude-fable-5-2",
+      "aliases": ["claude-fable-5-2", "claude-mythos-5-2"],
+      "provider": "anthropic",
+      "inputPerMillion": 8,
+      "cachedInputPerMillion": 0.2,
+      "cacheWritePerMillion": 10,
+      "cacheWrite1hPerMillion": 16,
+      "outputPerMillion": 40
+    },
+    {
       "id": "claude-fable-5-1",
       "aliases": ["claude-fable-5-1", "claude-mythos-5-1"],
       "provider": "anthropic",
@@ -142,6 +152,16 @@
       "cacheWritePerMillion": 12.5,
       "cacheWrite1hPerMillion": 20,
       "outputPerMillion": 50
+    },
+    {
+      "id": "claude-opus-5-5",
+      "aliases": ["claude-opus-5-5"],
+      "provider": "anthropic",
+      "inputPerMillion": 4,
+      "cachedInputPerMillion": 0.2,
+      "cacheWritePerMillion": 5,
+      "cacheWrite1hPerMillion": 8,
+      "outputPerMillion": 20
     },
     {
       "id": "claude-opus-5",
@@ -214,6 +234,16 @@
       "outputPerMillion": 75
     },
     {
+      "id": "claude-sonnet-5-5",
+      "aliases": ["claude-sonnet-5-5"],
+      "provider": "anthropic",
+      "inputPerMillion": 2,
+      "cachedInputPerMillion": 0.1,
+      "cacheWritePerMillion": 2.5,
+      "cacheWrite1hPerMillion": 4,
+      "outputPerMillion": 10
+    },
+    {
       "id": "claude-sonnet-5",
       "aliases": ["claude-sonnet-5"],
       "provider": "anthropic",
@@ -254,6 +284,21 @@
       "cacheWrite1hPerMillion": 6,
       "outputPerMillion": 15,
       "longContext": { "thresholdTokens": 200000, "inputMultiplier": 2, "outputMultiplier": 1.5 }
+    },
+    {
+      "id": "claude-haiku-5-5",
+      "aliases": ["claude-haiku-5-5"],
+      "provider": "anthropic",
+      "inputPerMillion": 0.1,
+      "cachedInputPerMillion": 0.01,
+      "cacheWritePerMillion": 0.125,
+      "cacheWrite1hPerMillion": 0.2,
+      "outputPerMillion": 0.5,
+      "longContext": {
+        "thresholdTokens": 100000,
+        "inputMultiplier": 5,
+        "outputMultiplier": 5
+      }
     },
     {
       "id": "claude-haiku-4-5",

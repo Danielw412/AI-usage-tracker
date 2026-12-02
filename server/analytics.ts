@@ -98,12 +98,22 @@ function activeProjectionHistory(
   };
 }
 
+/** A quota reading older than this no longer describes the current pace. */
+export const PROJECTION_STALE_SECONDS = 15 * 60;
+/** Fewer samples than this fit a line through noise, not a trend. */
+const MIN_PROJECTION_SAMPLES = 3;
+
 export function calculateProjection(
   current: RateLimitWindow | null,
   history: RateLimitWindow[]
 ): LimitProjection {
   if (!current) return EMPTY_PROJECTION;
   const now = Math.floor(Date.now() / 1000);
+  // A window that already reset, or a reading that stopped updating (polling
+  // backed off, the machine slept), says nothing about where this window ends.
+  if (current.resetsAt <= now || now - current.observedAt > PROJECTION_STALE_SECONDS) {
+    return EMPTY_PROJECTION;
+  }
   const recentWindow = current.windowDurationMins <= 360 ? 90 * 60 : 24 * 60 * 60;
   const active = activeProjectionHistory(current, history);
   const recent = active.points.filter((point) => point.observedAt >= now - recentWindow);
@@ -138,11 +148,15 @@ export function calculateProjection(
       : fit.spanSeconds >= 30 * 60 && recent.length >= 4
         ? 'medium'
         : 'low';
+  // The burn rate is still worth showing, but a low-confidence fit extrapolated
+  // to the reset is a guess. At the limit the outcome is known regardless.
+  const extrapolate = current.usedPercent >= 100 ||
+    (fitPoints.length >= MIN_PROJECTION_SAMPLES && confidence !== 'low');
 
   return {
-    projectedPercentAtReset: Math.max(0, projected),
+    projectedPercentAtReset: extrapolate ? Math.max(0, projected) : null,
     projectedExhaustionAt:
-      projectedExhaustionAt && projectedExhaustionAt <= current.resetsAt
+      extrapolate && projectedExhaustionAt && projectedExhaustionAt <= current.resetsAt
         ? projectedExhaustionAt
         : null,
     percentPerHour: fit.slopePerSecond * 3600,

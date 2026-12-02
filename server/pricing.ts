@@ -70,6 +70,13 @@ function selectPricingRate(pricing: ModelPricing, observedAt?: number): PricingR
   return applicableChange ?? pricing;
 }
 
+/**
+ * A dated snapshot suffix: `-2025-09-29` (OpenAI) or `-20250929` (Anthropic).
+ * Only these may inherit the price of the alias they extend; any other suffix
+ * (`-mini`, `-pro`, `-5`, ...) names a different model with its own price.
+ */
+const SNAPSHOT_SUFFIX = /^-(?:\d{4}-\d{2}-\d{2}|\d{8})$/;
+
 export function findPricing(model: string): ModelPricing | null {
   const normalized = normalizeModelName(model);
   const config = loadPricingConfig();
@@ -79,10 +86,12 @@ export function findPricing(model: string): ModelPricing | null {
   );
   if (exact) return exact;
 
-  // Snapshot model IDs usually append a date. Match the longest alias prefix.
+  // A dated snapshot of a priced model costs the same as the model.
   const candidates = config.models
-    .flatMap((entry) => [entry.id, ...entry.aliases].map((alias) => ({ entry, alias })))
-    .filter(({ alias }) => normalized.startsWith(`${normalizeModelName(alias)}-`))
+    .flatMap((entry) => [entry.id, ...entry.aliases].map((alias) => ({ entry, alias: normalizeModelName(alias) })))
+    .filter(({ alias }) =>
+      normalized.startsWith(alias) && SNAPSHOT_SUFFIX.test(normalized.slice(alias.length))
+    )
     .sort((a, b) => b.alias.length - a.alias.length);
   return candidates[0]?.entry ?? null;
 }

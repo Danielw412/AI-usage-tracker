@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import os from 'node:os';
+import { resolveCodexCommand } from './codex/binary.js';
 import type { CloudTask } from './types.js';
 
 type JsonRecord = Record<string, unknown>;
@@ -77,15 +78,15 @@ export function parseCloudTaskList(raw: string, now = Math.floor(Date.now() / 10
 }
 
 function runCodex(args: string[], timeoutMs: number): Promise<string> {
-  const binary = process.env.CODEX_BIN || 'codex';
+  const { command, shell } = resolveCodexCommand();
   return new Promise((resolve, reject) => {
-    const child = spawn(binary, args, {
+    const child = spawn(command, args, {
       // `codex cloud` appends a debug log named error.log to its working
       // directory on every call; keep it out of the checkout.
       cwd: os.tmpdir(),
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
-      shell: process.platform === 'win32'
+      shell
     });
     let stdout = '';
     let stderr = '';

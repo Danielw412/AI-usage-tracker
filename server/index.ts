@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
@@ -9,7 +10,9 @@ import { ConfigError, flagEnv, loadTrackerConfig, type TrackerConfig } from './c
 import { demoDevices, demoOverview, demoWindowDetail, demoWindows } from './demo.js';
 import { loadPricingConfig } from './pricing.js';
 import { isProviderId, providerInfo, type Provider, type ProviderRuntime } from './providers.js';
+import { listenPlan, requestGuards, securityHeaders, urlFor } from './security.js';
 import { createSyncClient } from './sync/client.js';
+import { createUsageOnlyRedactor } from './sync/privacy.js';
 import { createDeviceRegistry, deviceStatuses } from './sync/registry.js';
 import { createSyncRouter } from './sync/server.js';
 import type { ProviderId, SyncOverview } from './types.js';
@@ -42,8 +45,7 @@ try {
 }
 
 const version = readVersion();
-const port = Number(process.env.PORT || 8893);
-const host = process.env.HOST?.trim() || undefined;
+const { port, host } = config.network;
 const demoMode = process.env.DEMO_MODE === 'true';
 const isCollector = config.role === 'collector';
 const registry = config.role === 'server' ? createDeviceRegistry(config.dataDir) : null;
@@ -114,6 +116,21 @@ providers = {
   })
 };
 
+// Collectors redact what they queue when SYNC_PRIVACY=usage-only. The usage-only
+// ids are always derived, because switching back to full sync has to withdraw
+// the records the server holds under them.
+if (isCollector && !demoMode) {
+  for (const provider of Object.values(providers)) {
+    const usageOnly = createUsageOnlyRedactor(config.sync.secret!, `${config.deviceId}:${provider.id}`);
+    const { migrated } = provider.store.configureSyncPrivacy(config.sync.privacy, usageOnly);
+    if (migrated) {
+      console.log(
+        `SYNC_PRIVACY is now ${config.sync.privacy}: ${provider.label} history on the central server will be replaced on the next sync.`
+      );
+    }
+  }
+}
+
 const syncClient = isCollector && !demoMode
   ? createSyncClient({
       centralUrl: config.sync.centralUrl!,
@@ -123,6 +140,7 @@ const syncClient = isCollector && !demoMode
       installId: config.installId,
       role: config.role,
       version,
+      privacy: config.sync.privacy,
       sources: Object.values(providers).map((provider) => ({
         provider: provider.id,
         store: provider.store,
@@ -138,6 +156,9 @@ const syncClient = isCollector && !demoMode
   : null;
 
 const app = express();
+app.disable('x-powered-by');
+app.use(securityHeaders());
+app.use(requestGuards({ allowedHosts: config.network.allowedHosts }));
 
 // The sync API parses its own (larger) request bodies, so it is mounted before
 // the default JSON parser.
@@ -149,7 +170,8 @@ if (registry && config.sync.secret) {
     selfDeviceId: config.deviceId
   }));
 }
-app.use(express.json());
+// The dashboard's own requests carry no meaningful body.
+app.use(express.json({ limit: '16kb' }));
 
 const configuredDefault = process.env.DEFAULT_PROVIDER;
 const defaultProvider: ProviderId =
@@ -312,26 +334,59 @@ app.use((request, response, next) => {
   response.sendFile(path.join(clientDist, 'index.html'));
 });
 
-const where = `http://${host ?? 'localhost'}:${port}`;
-const onListening = (error?: Error) => {
-  if (error) {
-    // Express 5 hands listen errors to this callback instead of throwing. Without
-    // exiting, a tracker whose HOST address is not up yet (Tailscale still
-    // starting at boot) would keep running without serving anything, and the
-    // service manager would never restart it.
+const servers: http.Server[] = [];
+
+function listenOn(address: string): Promise<http.Server> {
+  return new Promise((resolve, reject) => {
+    const server = http.createServer(app);
+    server.once('error', reject);
+    server.listen(port, address, () => {
+      server.off('error', reject);
+      servers.push(server);
+      resolve(server);
+    });
+  });
+}
+
+/**
+ * A VPN or Tailscale address may not exist yet at boot. Keep this machine's own
+ * dashboard up on loopback and bind the private address once it appears.
+ */
+function bindWhenAvailable(address: string, delayMs = 5_000): void {
+  const url = urlFor(address, port);
+  void listenOn(address).then(
+    () => console.log(`Also listening on ${url}.`),
+    (error: NodeJS.ErrnoException) => {
+      if (delayMs === 5_000) {
+        console.warn(`Cannot listen on ${url} yet (${error.code ?? error.message}); retrying in the background.`);
+      }
+      const timer = setTimeout(() => bindWhenAvailable(address, Math.min(60_000, delayMs * 2)), delayMs);
+      timer.unref();
+    }
+  );
+}
+
+const plan = listenPlan(host);
+const where = urlFor(plan.primary, port);
+listenOn(plan.primary).then(
+  () => {
+    const enabled = Object.values(providers).filter((provider) => provider.enabled).map((provider) => provider.label);
+    console.log(
+      `AI Usage Tracker ${version} (${config.role}, device "${config.deviceId}"): ${where} (${enabled.join(', ') || 'no providers enabled'})`
+    );
+    if (plan.secondary) bindWhenAvailable(plan.secondary);
+    if (isCollector) console.log(`Sending usage to ${config.sync.centralUrl}; the outbox keeps it while the server is unreachable.`);
+    if (config.role === 'server') console.log('Accepting usage from collectors at /api/sync.');
+    if (demoMode) console.log('DEMO_MODE is enabled.');
+  },
+  (error: Error) => {
+    // Without exiting, a tracker that cannot bind its main address (the port is
+    // taken) would keep running without serving, and the service manager would
+    // never restart it.
     console.error(`AI Usage Tracker cannot listen on ${where}: ${error.message}`);
     process.exit(1);
   }
-  const enabled = Object.values(providers).filter((provider) => provider.enabled).map((provider) => provider.label);
-  console.log(
-    `AI Usage Tracker ${version} (${config.role}, device "${config.deviceId}"): ${where} (${enabled.join(', ') || 'no providers enabled'})`
-  );
-  if (isCollector) console.log(`Sending usage to ${config.sync.centralUrl}; the outbox keeps it while the server is unreachable.`);
-  if (config.role === 'server') console.log('Accepting usage from collectors at /api/sync.');
-  if (demoMode) console.log('DEMO_MODE is enabled.');
-};
-if (host) app.listen(port, host, onListening);
-else app.listen(port, onListening);
+);
 
 if (!demoMode) {
   for (const provider of Object.values(providers)) provider.start();
@@ -339,6 +394,7 @@ if (!demoMode) {
 }
 
 function shutdown(): void {
+  for (const server of servers) server.close();
   syncClient?.stop();
   for (const provider of Object.values(providers)) provider.stop();
   process.exit(0);

@@ -29,7 +29,8 @@ type JsonRecord = Record<string, unknown>;
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** Bump when parsing changes so every transcript is indexed again. */
-export const CLAUDE_PARSER_VERSION = '4';
+// 5: re-price Opus 5.5, Fable 5.2 and Sonnet 5.5, which used to borrow older models' prices.
+export const CLAUDE_PARSER_VERSION = '5';
 
 function isRecord(value: unknown): value is JsonRecord {
   return typeof value === 'object' && value !== null && !Array.isArray(value);

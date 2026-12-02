@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Node ${{ matrix.node }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: ['22', '24']
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
+      - name: Smoke test the production build in demo mode
+        shell: bash
+        env:
+          DEMO_MODE: 'true'
+          PORT: '18893'
+          QUOTA_POLLING: 'false'
+          WATCH_SESSIONS: 'false'
+          CODEX: 'false'
+          CLAUDE_CODE: 'false'
+        run: |
+          export DATA_DIR="$RUNNER_TEMP/aut-data"
+          node dist-server/index.js > "$RUNNER_TEMP/server.log" 2>&1 &
+          server=$!
+          trap 'kill $server 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:18893/api/health > /dev/null 2>&1 && break
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:18893/api/health | grep -q '"ok":true'
+          curl -fsS 'http://127.0.0.1:18893/api/overview?provider=codex' | grep -q '"fiveHour"'
+          curl -fsS http://127.0.0.1:18893/ | grep -qi '<div id="root"'
+          # The request guards are on: a foreign Host and a cross-site API call are refused.
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: rebind.example.com' http://127.0.0.1:18893/)" = 421
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Origin: https://evil.example.com' 'http://127.0.0.1:18893/api/refresh?provider=codex')" = 403
+          echo "Smoke test passed"
+        # Print the server log if anything above failed.
+      - name: Server log
+        if: failure()
+        shell: bash
+        run: cat "$RUNNER_TEMP/server.log" || true
+
+  audit:
+    name: npm audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm audit --audit-level=high
