@@ -5,3 +5,9 @@ data/*
 !data/.gitkeep
 .env
 *.log
+logs/
+
+# Local agent tooling (skills, settings) belongs to whoever runs the agent.
+.agents/
+.claude/
+skills-lock.json
