@@ -133,7 +133,7 @@ DEVICE_ID=latitude7370          # any stable name; defaults to the hostname
 DEVICE_LABEL=Linux server
 SYNC_SECRET=<long random value>  # node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
 PORT=8893
-HOST=100.x.y.z                  # the server's Tailscale IP (tailscale ip -4): only the tailnet can reach it
+HOST=100.x.y.z                  # the server's Tailscale IP (tailscale ip -4): only the tailnet (and the server itself) can reach it
 CODEX_BIN=/home/<you>/.local/bin/codex   # absolute path (`which codex`)
 ```
 
@@ -144,7 +144,7 @@ bash scripts/install-linux-service.sh
 journalctl --user -u ai-usage-tracker -f
 ```
 
-The script writes `~/.config/systemd/user/ai-usage-tracker.service` for this checkout and the Node.js found on `PATH` (set `NODE_BIN` to pick another, for example `NODE_BIN=$(nvm which default)`), enables it, enables lingering, and restarts it. Rerun it after moving the checkout or changing Node versions. The unit restarts the tracker whenever it exits, so if the Tailscale address is not up yet at boot, the tracker exits, waits 10 seconds, and tries again.
+The script writes `~/.config/systemd/user/ai-usage-tracker.service` for this checkout and the Node.js found on `PATH` (set `NODE_BIN` to pick another, for example `NODE_BIN=$(nvm which default)`), enables it, enables lingering, and restarts it. Rerun it after moving the checkout or changing Node versions. If the Tailscale address is not up yet at boot, the tracker serves `127.0.0.1` right away and binds the Tailscale address in the background as soon as it appears; the unit still restarts the tracker if it ever exits.
 
 The dashboard is at `http://<server>:8893`, for example `http://latitude7370.<tailnet>.ts.net:8893`. The server scans its own sessions exactly as a standalone install does.
 
@@ -177,7 +177,7 @@ The first time a collector reaches a server, it sends everything it has ever ind
 
 - Every sync request carries `Authorization: Bearer <SYNC_SECRET>`; the server compares it in constant time and answers 401 otherwise. A server refuses to start without `SYNC_SECRET`, and so does a collector.
 - The sync API is meant for a private network such as Tailscale. For traffic over anything else, put the server behind HTTPS (for example `tailscale serve` or a reverse proxy) and use an `https://` `CENTRAL_URL`.
-- The dashboard pages themselves are unauthenticated, as before. Use `HOST` to listen only on the Tailscale interface, or firewall the port.
+- The dashboard pages themselves are unauthenticated. The tracker listens on `127.0.0.1` unless `HOST` says otherwise; set `HOST` to the Tailscale IP to share it with the tailnet, and only use `0.0.0.0` on a network you trust. Requests addressed to unknown public host names (DNS rebinding) and cross-site API calls are refused; see [SECURITY.md](SECURITY.md) and `ALLOWED_HOSTS`.
 - A collector may not use the server's own device id (it gets a clear 409 error). If two installations report with the same `DEVICE_ID`, the device list warns about it.
 
 ### Offline queue behavior
@@ -188,6 +188,30 @@ The first time a collector reaches a server, it sends everything it has ever ind
 - When the connection returns, the collector logs `Reconnected ... uploading N queued records` and drains the queue.
 - Until every active device has synchronized past a window, that window's chat shares are **provisional**: the dashboard marks them when a device is more than ten minutes behind, and they update by themselves when the late events arrive. A collector silent for `SYNC_DEVICE_RETIRE_DAYS` (30) stops holding windows provisional.
 - The device list in the top bar (shown once more than one device reports) lists each device as online or offline, with when it last synced, how many records it has queued, and how far it has synchronized.
+
+### Usage-only sync
+
+Set `SYNC_PRIVACY=usage-only` on a collector (a work laptop, say) to keep everything a person typed or named on that machine. It still uploads every number the dashboard needs: token events, API-equivalent cost, prompt timing, models, and quota samples. What changes:
+
+- prompt text, chat titles and generated names, previews, project paths and names, git branches, `exec` labels, and log file paths are never sent;
+- chat and session ids are replaced by keyed hashes (HMAC of the id with `SYNC_SECRET`, the device id, and the provider), so the server can still group a chat's events and attribute quota to it without learning the real ids;
+- the server shows those chats under generic names such as "CLI chat".
+
+The collector's own `data/` keeps full detail. Changing `SYNC_PRIVACY` on a collector that already synced withdraws what the server holds from it under the old mode (its sessions, prompts, and chat names) and sends its history again under the new one on the next sync, so the server never keeps both copies. The server's `GET /api/sync/status` reports which mode each collector uses.
+
+### Moving history without a network
+
+When a machine cannot reach the server at all (no Tailscale, an air-gapped box, a one-off backfill), carry its history over in a file:
+
+```bash
+# on the device (any role); honours SYNC_PRIVACY, or pass --privacy usage-only
+npm run build && npm run offline -- export laptop-usage.json
+
+# on the central server, while the tracker is running
+npm run offline -- import laptop-usage.json            # or --url http://127.0.0.1:<PORT>
+```
+
+The import goes through the server's own sync API with `SYNC_SECRET`, exactly like a collector upload, so it is validated the same way, recomputes the windows the events fall into, and is safe to repeat. The device appears in the device list with its newest exported event as its "synced through" time.
 
 ### Adding another collector later
 
@@ -215,6 +239,8 @@ While the server restarts, collectors keep their changes queued and upload them 
 
 In **Usage over the window**, choose **5 hours** or **7 days**, then use the arrows or the drop-down to step through windows. **Current window** keeps the live projection; a past window shows the samples recorded for it. For each window the panel shows the start and reset time, final usage, the progression chart with activity lanes, attributed and unattributed usage, attribution coverage, the split by device, and every chat that used it with its share (and how much of that share was shared with concurrent chats), tokens, API-equivalent cost, model, device, and source.
 
+Above the chart, **1h / 5h / 24h / All** zoom to the most recent hours (presets as long as the window itself are hidden), the brush under the chart selects any span, **Fit Y axis** scales the axis to the visible values, **Projection** hides the dashed trend line, and the expand button opens the same chart in a large dialog. The activity lanes follow the zoom. The preset and both toggles are remembered in this browser.
+
 Windows come from the reset history already stored with each quota sample, so they survive restarts and go back as far as samples do (the picker lists 35 days of 5-hour windows and 190 days of 7-day windows). Idle reset times, which slide forward on every poll until usage starts a window, are not listed.
 
 ### Upgrading an existing installation
@@ -230,7 +256,7 @@ All endpoints need the bearer secret and are only mounted when `TRACKER_ROLE=ser
 | `POST /api/sync/upload` | `{protocol: 1, deviceId, deviceLabel, installId, provider, records: [{seq, kind, key, data}]}` | `{ok, acked: [seq], rejected: [{seq, error}], serverInstanceId, serverTime}` |
 | `POST /api/sync/heartbeat` | `{protocol: 1, deviceId, deviceLabel, installId, status}` | `{ok, serverInstanceId, serverTime}` |
 
-Record kinds are `event`, `part`, `prompt`, `thread`, `sample`, and the removals `remove-part`, `remove-event`, `remove-prompt` (a Claude session superseded by its continuation, for example). Dashboard-side endpoints: `GET /api/windows?provider=&duration=300|10080`, `GET /api/windows/detail?provider=&duration=&resetsAt=`, `GET /api/devices?provider=`, and `GET /api/sync/status` (the collector's queue and connection state; on the server it needs the bearer secret).
+Record kinds are `event`, `part`, `prompt`, `thread`, `sample` (with an optional `accountKey`), and the removals `remove-part`, `remove-event`, `remove-prompt` (a Claude session superseded by its continuation, for example) and `remove-thread` (chat names withdrawn by a collector that switched to usage-only sync). A server that does not know a kind rejects just that record. Dashboard-side endpoints: `GET /api/windows?provider=&duration=300|10080`, `GET /api/windows/detail?provider=&duration=&resetsAt=`, `GET /api/devices?provider=`, and `GET /api/sync/status` (the collector's queue and connection state; on the server it needs the bearer secret).
 
 ## Configuration
 
@@ -248,14 +274,16 @@ Copy `.env.example` to `.env`. Supported values:
 | `SYNC_HEARTBEAT_MS` | `90000` | Collector heartbeat and idle reconciliation cadence. |
 | `SYNC_MAX_BACKOFF_MS` | `300000` | Longest wait between retries while the server is unreachable. |
 | `SYNC_DEVICE_RETIRE_DAYS` | `30` | A collector silent this long no longer keeps windows provisional. |
+| `SYNC_PRIVACY` | `full` | Collectors: `usage-only` uploads numbers and hashed ids only, no prompts, names, or paths. See [Usage-only sync](#usage-only-sync). |
 | `WATCH_SESSIONS` | `true` | Index transcripts as soon as they change; the periodic scan remains as a safety net. |
 | `QUOTA_POLLING` | `true` (`false` for collectors) | Poll account quota, account details, and cloud tasks. |
-| `HOST` | all interfaces | Address to listen on, for example the Tailscale IP. |
+| `HOST` | `127.0.0.1` | Address to listen on. A private address such as the Tailscale IP is served next to `127.0.0.1` and bound once it comes up; `0.0.0.0` listens everywhere. |
+| `ALLOWED_HOSTS` | unset | Extra host names the dashboard answers to (comma-separated, `.example.com` for a domain, `*` for any). IPs, `localhost`, dotless names, and `.local`, `.lan`, `.home.arpa`, `.internal`, `.ts.net` names are always allowed. |
 | `DATA_DIR` | `./data` | Folder for databases, device identity, and sync state. |
 | `CODEX` | `true` | Set to `false` to turn the Codex provider off. |
 | `CLAUDE_CODE` | `true` | Set to `false` to turn the Claude Code provider off. |
 | `DEFAULT_PROVIDER` | `codex` | Provider shown first: `codex` or `claude`. |
-| `CODEX_BIN` | `codex` | Codex executable or full path to it. |
+| `CODEX_BIN` | `codex` | Codex executable or full path to it. On Windows without `codex` on PATH, the standalone CLI install and then the Codex desktop app's bundled `codex.exe` are used automatically. A path with spaces needs no quoting. |
 | `CODEX_HOME` | `~/.codex` | Folder containing Codex sessions and archived sessions. |
 | `RATE_LIMIT_POLL_MS` | `60000` | Codex account quota polling interval. |
 | `ACCOUNT_USAGE_POLL_MS` | `900000` | Codex account daily-token summary polling interval. |
@@ -265,10 +293,11 @@ Copy `.env.example` to `.env`. Supported values:
 | `SESSION_SCAN_MS` | `120000` | Full reconciliation scan of Codex session logs (also the Claude default); changed files are indexed sooner through file notifications. |
 | `CLAUDE_CONFIG_DIR` | `~/.claude` | Folder Claude Code stores its transcripts, sessions, and credentials in. |
 | `CLAUDE_CODE_OAUTH_TOKEN` | unset | Long-lived token from `claude setup-token`; otherwise the stored sign-in is used. |
+| `CLAUDE_REFRESH_COMMAND` | unset | Opt-in command run when Claude Code's sign-in token has expired, to make Claude Code renew it. Runs through the system shell at most every 30 minutes with a 60 s timeout; its output is discarded. Never runs when signed out. |
 | `CLAUDE_USAGE_POLL_MS` | `120000` | Claude usage endpoint polling interval. |
 | `CLAUDE_SESSION_SCAN_MS` | `SESSION_SCAN_MS` | Claude transcript scan interval. |
 | `DEMO_MODE` | `false` | Use generated sample data. |
-| `PORT` | `8893` | Backend and production-web port. |
+| `PORT` | `8893` | Backend and production-web port (1-65535; anything else is a configuration error). |
 | `DEBUG_AI_USAGE_TRACKER` | `false` | Print adapter and parser diagnostics (`DEBUG_USAGE_DASHBOARD` and `DEBUG_CODEX_DASHBOARD` remain accepted for compatibility). |
 
 On Windows, folder paths can be written as:
@@ -282,6 +311,7 @@ CLAUDE_CONFIG_DIR=C:\Users\YourName\.claude
 
 ```text
 ai-usage-tracker/
+├─ .github/workflows/ci.yml    Typecheck, tests, build, and a demo-mode smoke test on Windows and Linux; npm audit
 ├─ config/
 │  └─ pricing.json              API token prices (OpenAI and Anthropic) and model aliases
 ├─ scripts/
@@ -292,6 +322,7 @@ ai-usage-tracker/
 ├─ server/
 │  ├─ codex/
 │  │  ├─ AppServerClient.ts     JSON-RPC client for codex app-server
+│  │  ├─ binary.ts              Finds the codex executable (PATH, standalone install, desktop app)
 │  │  ├─ localThreadMetadata.ts Chat names, sources, and projects from the desktop state database
 │  │  ├─ normalize.ts           Compatibility layer for App Server payloads
 │  │  └─ provider.ts            Codex polling, scanning, and overview assembly
@@ -303,12 +334,15 @@ ai-usage-tracker/
 │  │  ├─ paths.ts               Where Claude Code keeps its files
 │  │  ├─ provider.ts            Claude Code polling, scanning, and overview assembly
 │  │  ├─ sessionLogs.ts         Transcript parser (tokens, prompts, subagents, titles)
+│  │  ├─ tokenRefresh.ts        Opt-in CLAUDE_REFRESH_COMMAND runner and sign-in messages
 │  │  └─ usageApi.ts            The endpoint behind /usage
 │  ├─ sync/
 │  │  ├─ client.ts              Collector: outbox upload, heartbeat, backoff
+│  │  ├─ privacy.ts             SYNC_PRIVACY=usage-only redaction and keyed ids
 │  │  ├─ protocol.ts            Wire format and validation of sync records
 │  │  ├─ registry.ts            Server: known devices, status, settled-through time
 │  │  └─ server.ts              Server: authenticated /api/sync endpoints
+│  ├─ accounts.ts               Which account is signed in (hashed), for per-account quota history
 │  ├─ analytics.ts              Projections, bank clustering, chart points, model efficiency
 │  ├─ cloudTasks.ts             Codex Cloud task listing through the CLI
 │  ├─ config.ts                 Role, device identity, and sync settings from the environment
@@ -316,10 +350,12 @@ ai-usage-tracker/
 │  ├─ demo.ts                   Generated UI test data for both providers
 │  ├─ index.ts                  Express API, roles, provider registry, and static hosting
 │  ├─ messageText.ts            Prompt and title cleaning shared by both parsers
+│  ├─ offline.ts                `npm run offline`: export a device's history to a file, import it on the server
 │  ├─ overview.ts               Assembles the dashboard payload from any provider's store
 │  ├─ pricing.ts                API-equivalent cost calculation
 │  ├─ providers.ts              The provider interface and runtime settings
 │  ├─ schema.ts                 Table definitions and the in-place migration of older databases
+│  ├─ security.ts               Host and origin checks, security headers, where to listen
 │  ├─ sessionLogs.ts            Codex rollout-log parser (resumable)
 │  ├─ sessionScan.ts            Incremental and change-driven indexing shared by both parsers
 │  ├─ sessionWatch.ts           File-system notifications for session folders
@@ -335,6 +371,8 @@ ai-usage-tracker/
 │  ├─ styles.css                Design tokens, layout, and components
 │  └─ types.ts                  Mirror of the server types
 ├─ .env.example
+├─ LICENSE                     The Unlicense (public domain)
+├─ SECURITY.md                 What is exposed, what is protected, how to report a problem
 ├─ package.json
 └─ vite.config.ts
 ```
@@ -391,6 +429,12 @@ For each active quota window, the backend fits a linear trend to recent local sn
 
 The projection is an estimate. The reported `usedPercent` and `resetsAt` values remain the authoritative values.
 If reported usage drops unexpectedly inside the same nominal window, the dashboard treats that point as a reset boundary and fits only the continuous samples after it. Raw values above 100% remain intact in storage, charts, and projections.
+
+The projected percentage at reset and the time to 100% are only shown when they mean something: at least three samples, confidence above *low* (half an hour of samples or more), a current reading no older than 15 minutes, and a reset time still ahead. Otherwise the card shows the burn rate alone, or nothing. A window already at the limit is shown as such regardless.
+
+### Accounts
+
+Quota windows belong to the signed-in account. The tracker reads which account that is without touching any token (`tokens.account_id` in Codex's `auth.json`, `oauthAccount.accountUuid` in Claude Code's state file) and tags each quota sample with a short hash of it. Charts, projections, and attribution only use the current account's samples, plus untagged samples stored before this existed, so switching accounts starts a fresh history instead of splicing two accounts into one chart; switching back brings the old one back. Samples a rescan finds in logs written before the switch stay untagged. Collectors send the tag with each sample, so a laptop signed in to a different account than the server does not pollute the server's charts. Token events themselves are not split by account.
 
 ### Thread tokens and models
 
@@ -493,13 +537,14 @@ npm run typecheck  # TypeScript checks for both sides
 npm test           # Parser, pricing, attribution, sync, migration, and window tests
 npm run build      # Compile backend and production frontend
 npm start          # Run the compiled production application
+npm run offline -- export|import <file>   # Move a device's history by file (see Multiple devices)
 ```
 
 ## Troubleshooting
 
 ### `codex` is not recognized
 
-Set an absolute executable path in `.env`:
+On Windows the tracker already falls back to the standalone CLI install and to the `codex.exe` the Codex desktop app ships with (`%LOCALAPPDATA%\OpenAI\Codex\bin`), re-checking every minute so app updates are picked up. Otherwise, set an absolute executable path in `.env`:
 
 ```dotenv
 CODEX_BIN=C:\path\to\codex.exe
@@ -511,9 +556,9 @@ Run `codex` directly first and confirm it is signed in. Set `DEBUG_AI_USAGE_TRAC
 
 If the error says the tracker is not allowed to launch `codex` (`spawn EPERM`), the server was started from a coding agent's sandboxed shell, for example a Codex desktop session running `npm start`. Processes started there inherit the sandbox and cannot launch `codex app-server` (or sometimes reach the network). Restart the tracker with `Start-ScheduledTask -TaskName "AI Usage Tracker"` so it runs outside the sandbox.
 
-### Dashboard says the Claude Code sign-in was not found or has expired
+### Dashboard says the Claude Code sign-in was not found, signed out, or expired
 
-Start `claude` in a terminal; it refreshes the stored sign-in on launch. If Claude Code lives somewhere other than `~/.claude`, set `CLAUDE_CONFIG_DIR`. On macOS the credentials are read from the keychain entry `Claude Code-credentials`.
+The dashboard tells three problems apart. **Sign-in not found** means Claude Code has never signed in on this machine. **Signed out** means the sign-in was cleared, for example after `claude auth logout`. For both, run `claude` and sign in (or `claude auth login`). **Token expired** means the sign-in is still there but its short-lived token ran out; start `claude` in a terminal and it renews the stored sign-in on launch. On a machine that sits unused, you can set `CLAUDE_REFRESH_COMMAND` to a command that makes Claude Code renew its stored sign-in. The tracker runs it only for an expired token, at most every 30 minutes, then reads the credentials again. Pick a command that doesn't send a prompt if you want to avoid using quota, and check that it works by confirming the dashboard reconnects after it runs. The tracker never runs a login for you. If Claude Code lives somewhere other than `~/.claude`, set `CLAUDE_CONFIG_DIR`. On macOS the credentials are read from the keychain entry `Claude Code-credentials`.
 
 ### Claude usage shows an old sample
 
@@ -537,6 +582,10 @@ On the server, the device list in the top bar (or `GET /api/devices?provider=cod
 
 Add an entry or alias to `config/pricing.json`, then restart the backend. Keep the price date current.
 
+### The browser shows "does not answer to the host name"
+
+You opened the dashboard through a public DNS name or a reverse proxy. Add that name to `ALLOWED_HOSTS` in `.env` and restart. (The check stops DNS-rebinding attacks; see [SECURITY.md](SECURITY.md).)
+
 ### SQLite warning on Node 22
 
 Node 22 may print an experimental warning for its built-in SQLite module. The dashboard still works. Newer Node releases may no longer print that warning.
@@ -548,3 +597,7 @@ Node 22 may print an experimental warning for its built-in SQLite module. The da
 - Claude Code costs and `/usage`: https://code.claude.com/docs/en/costs
 - Claude Code status-line data (rate-limit fields): https://code.claude.com/docs/en/statusline
 - Claude API pricing: https://platform.claude.com/docs/en/about-claude/pricing
+
+## License
+
+Released into the public domain under [the Unlicense](LICENSE): use, copy, modify, and redistribute it for any purpose, with no attribution needed. Pull requests are welcome.
