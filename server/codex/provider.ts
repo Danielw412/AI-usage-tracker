@@ -1,5 +1,5 @@
 import { AppServerClient } from './AppServerClient.js';
-import { classifyThreadSource, readLocalThreadMetadata } from './localThreadMetadata.js';
+import { classifyThreadSource, createLocalThreadMetadataReader } from './localThreadMetadata.js';
 import {
   normalizeAccount,
   normalizeDailyUsage,
@@ -80,6 +80,7 @@ export function createCodexProvider(config: CodexProviderConfig): Provider {
     legacyPartId: (row) => codexPartId(row.sourceFile)
   });
   const codex = new AppServerClient();
+  const localMetadataReader = createLocalThreadMetadataReader();
   let lastLocalMetadataRefresh = 0;
   const scanner = createSessionScanner({
     store,
@@ -142,7 +143,7 @@ export function createCodexProvider(config: CodexProviderConfig): Provider {
   }
 
   function localMetadataInputs(): ThreadMetadataInput[] {
-    return readLocalThreadMetadata().map((item) => ({
+    return localMetadataReader.read().map((item) => ({
       threadId: item.threadId,
       displayName: item.displayName,
       preview: item.preview,
@@ -379,6 +380,7 @@ export function createCodexProvider(config: CodexProviderConfig): Provider {
       for (const timer of timers) clearInterval(timer);
       timers.length = 0;
       scanner.stop();
+      localMetadataReader.close();
       codex.stop();
     },
     async refresh() {
