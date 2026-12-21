@@ -142,7 +142,10 @@ function extractThreadId(record: JsonRecord): string | null {
   if (!type.includes('session') && !type.includes('metadata') && !type.includes('thread')) {
     return null;
   }
-  return findString(record, ['thread_id', 'threadId', 'session_id', 'sessionId', 'id']);
+  const keys = String(record.type).toLowerCase() === 'session_meta'
+    ? ['id', 'thread_id', 'threadId', 'session_id', 'sessionId']
+    : ['thread_id', 'threadId', 'session_id', 'sessionId', 'id'];
+  return findString(record, keys);
 }
 
 function extractProjectPath(record: JsonRecord): string | null {
@@ -256,7 +259,7 @@ type SerializedPrompt = Omit<PromptAccumulator, 'modelTokens'> & { modelTokens: 
 // Re-index existing rollouts so prompts repeated in a later turn and quota
 // samples logged without token usage are picked up, and dated-snapshot-only
 // pricing is applied; collectors send the corrected records to the server.
-export const CODEX_PARSER_VERSION = '9';
+export const CODEX_PARSER_VERSION = '10';
 
 /** Everything needed to continue parsing a rollout after its last complete line. */
 interface CodexParserState {

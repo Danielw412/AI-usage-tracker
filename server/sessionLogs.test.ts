@@ -186,3 +186,54 @@ test('keeps quota samples from records that carry no token usage', async () => {
     cleanup();
   }
 });
+
+for (const { name, metadata, threadId } of [
+  {
+    name: 'attributes a fork to its native thread instead of its root session or seed',
+    metadata: {
+      id: '11111111-1111-4111-8111-111111111111',
+      session_id: '22222222-2222-4222-8222-222222222222',
+      forked_from_id: '33333333-3333-4333-8333-333333333333'
+    },
+    threadId: '11111111-1111-4111-8111-111111111111'
+  },
+  {
+    name: 'keeps native id-only session headers working',
+    metadata: { id: '11111111-1111-4111-8111-111111111111' },
+    threadId: '11111111-1111-4111-8111-111111111111'
+  },
+  {
+    name: 'keeps session_id-only legacy headers working',
+    metadata: { session_id: '22222222-2222-4222-8222-222222222222' },
+    threadId: '22222222-2222-4222-8222-222222222222'
+  }
+]) {
+  test(name, async () => {
+    const tmp_dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tracker-session-identity-'));
+    const source_file = path.join(tmp_dir, 'rollout.jsonl');
+    const records = [
+      { type: 'session_meta', payload: metadata },
+      { type: 'turn_context', payload: { model: 'gpt-5.6-sol' } },
+      {
+        timestamp: '2026-12-03T00:00:00.000Z',
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: { last_token_usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 } }
+        }
+      }
+    ];
+    fs.writeFileSync(source_file, `${records.map((record) => JSON.stringify(record)).join('\n')}\n`);
+    try {
+      const parsed = await parseSessionFile(source_file);
+      assert.ok(parsed);
+      assert.equal(parsed.summary.threadId, threadId);
+      assert.equal(parsed.summary.totalTokens, 12);
+      assert.equal(parsed.events.length, 1);
+      assert.equal(parsed.events[0].threadId, threadId);
+      assert.equal(parsed.events[0].totalTokens, 12);
+    } finally {
+      fs.rmSync(tmp_dir, { recursive: true, force: true });
+    }
+  });
+}
