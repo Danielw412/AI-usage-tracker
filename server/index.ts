@@ -8,7 +8,8 @@ import { createClaudeProvider } from './claude/provider.js';
 import { createCodexProvider } from './codex/provider.js';
 import { ConfigError, flagEnv, loadTrackerConfig, type TrackerConfig } from './config.js';
 import { demoDevices, demoOverview, demoWindowDetail, demoWindows } from './demo.js';
-import { loadPricingConfig } from './pricing.js';
+import { createPriceFeed } from './priceFeed.js';
+import { effectivePricing } from './pricing.js';
 import { isProviderId, providerInfo, type Provider, type ProviderRuntime } from './providers.js';
 import { listenPlan, requestGuards, securityHeaders, urlFor } from './security.js';
 import { createSyncClient } from './sync/client.js';
@@ -130,6 +131,22 @@ if (isCollector && !demoMode) {
     }
   }
 }
+
+/** Usage indexed before its model had a price gets one as soon as it is known. */
+function repriceStoredUsage(): void {
+  for (const provider of Object.values(providers)) {
+    try {
+      const { events } = provider.store.repriceUnpriced();
+      if (events > 0) console.log(`Priced ${events} stored ${provider.label} responses that had no known price.`);
+    } catch (error) {
+      console.warn(`Could not price stored ${provider.label} usage:`, (error as Error).message);
+    }
+  }
+}
+
+const priceFeed = config.priceUpdates && !demoMode
+  ? createPriceFeed({ dataDir: config.dataDir, onUpdate: repriceStoredUsage })
+  : null;
 
 const syncClient = isCollector && !demoMode
   ? createSyncClient({
@@ -304,7 +321,7 @@ app.get('/api/devices', (request, response) => {
 });
 
 app.get('/api/pricing', (_request, response) => {
-  response.json(loadPricingConfig());
+  response.json(effectivePricing());
 });
 
 app.post('/api/refresh', async (request, response) => {
@@ -389,6 +406,7 @@ listenOn(plan.primary).then(
 );
 
 if (!demoMode) {
+  priceFeed?.start();
   for (const provider of Object.values(providers)) provider.start();
   syncClient?.start();
 }
@@ -396,6 +414,7 @@ if (!demoMode) {
 function shutdown(): void {
   for (const server of servers) server.close();
   syncClient?.stop();
+  priceFeed?.stop();
   for (const provider of Object.values(providers)) provider.stop();
   process.exit(0);
 }

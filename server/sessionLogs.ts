@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { StoredThreadEvent, UsageStore } from './db.js';
@@ -24,6 +25,7 @@ import type {
   ThreadSource,
   TokenUsage
 } from './types.js';
+import { zstdSupported } from './zstd.js';
 
 const AUTO_REVIEW_MODEL = 'codex-auto-review';
 
@@ -75,7 +77,9 @@ function usageFrom(value: unknown): TokenUsage | null {
     value.reasoning_output_tokens ?? value.reasoningOutputTokens
   );
   const totalTokens = toNumber(value.total_tokens ?? value.totalTokens) || inputTokens + outputTokens;
-  if (inputTokens + outputTokens + totalTokens === 0) return null;
+  // With no input or output, `total_tokens` is the size of the context after a
+  // compaction, not a request.
+  if (inputTokens + outputTokens === 0) return null;
   return {
     inputTokens,
     cachedInputTokens: Math.min(cachedInputTokens, inputTokens),
@@ -96,6 +100,23 @@ function findIncrementalUsage(record: JsonRecord): TokenUsage | null {
     return usageFrom(payload.usage);
   }
   return null;
+}
+
+/**
+ * The session's running totals from a `token_count` record, as a comparable
+ * string. Codex logs the same `token_count` again when something else in it
+ * changed (a new turn, a quota update); the totals then stay exactly the same,
+ * while any real request raises them.
+ */
+function cumulativeUsageKey(record: JsonRecord): string | null {
+  const payload = isRecord(record.payload) ? record.payload : record;
+  const info = isRecord(payload.info) ? payload.info : null;
+  const total = usageFrom(info?.total_token_usage ?? info?.totalTokenUsage);
+  return total
+    ? [
+        total.inputTokens, total.cachedInputTokens, total.outputTokens, total.reasoningOutputTokens, total.totalTokens
+      ].join('|')
+    : null;
 }
 
 function eventType(record: JsonRecord): string {
@@ -253,10 +274,9 @@ interface PromptAccumulator extends PromptMetric {
 type SerializedPrompt = Omit<PromptAccumulator, 'modelTokens'> & { modelTokens: Array<[string, number]> };
 
 /** Bump when parsing changes so every rollout is indexed again. */
-// Re-index existing rollouts so prompts repeated in a later turn and quota
-// samples logged without token usage are picked up, and dated-snapshot-only
-// pricing is applied; collectors send the corrected records to the server.
-export const CODEX_PARSER_VERSION = '9';
+// 10: a `token_count` logged twice, or one that only reports the context size,
+// no longer counts as a request. Collectors send the corrected records to the server.
+export const CODEX_PARSER_VERSION = '10';
 
 /** Everything needed to continue parsing a rollout after its last complete line. */
 interface CodexParserState {
@@ -285,19 +305,27 @@ interface CodexParserState {
   pricedEvents: number;
   eventCount: number;
   promptCount: number;
+  lastCumulativeUsage: string | null;
 }
 
 export interface ParsedSession extends ParsedSessionPart {
   limits: RateLimitWindow[];
 }
 
+const COMPRESSED = '.zst';
+
+/** The path a rollout had before Codex compressed it. */
+function uncompressedPath(filePath: string): string {
+  return filePath.endsWith(COMPRESSED) ? filePath.slice(0, -COMPRESSED.length) : filePath;
+}
+
 /**
- * A rollout keeps its file name when Codex moves it into `archived_sessions`,
- * so the name (not the path) identifies the part on every device.
+ * A rollout keeps its file name when Codex moves it into `archived_sessions` or
+ * compresses it, so the name (not the path) identifies the part on every device.
  */
 export function codexPartId(sourceFile: string): string {
   // Split on both separators so rows migrated from another OS map the same way.
-  return sourceFile.replace(/#sidechain$/, '').split(/[\\/]/).filter(Boolean).at(-1) ?? sourceFile;
+  return uncompressedPath(sourceFile.replace(/#sidechain$/, '')).split(/[\\/]/).filter(Boolean).at(-1) ?? sourceFile;
 }
 
 function userMessageKey(cleaned: string): string {
@@ -333,6 +361,7 @@ export class CodexRolloutParser implements ResumableParser {
   private pricedEvents = 0;
   private eventCount = 0;
   private promptCount = 0;
+  private lastCumulativeUsage: string | null = null;
   /** Produced since this parser was created or restored. */
   private readonly events: StoredThreadEvent[] = [];
   private readonly prompts: PromptMetric[] = [];
@@ -377,6 +406,7 @@ export class CodexRolloutParser implements ResumableParser {
     this.pricedEvents = state.pricedEvents;
     this.eventCount = state.eventCount;
     this.promptCount = state.promptCount;
+    this.lastCumulativeUsage = state.lastCumulativeUsage;
   }
 
   snapshot(): CodexParserState {
@@ -407,7 +437,8 @@ export class CodexRolloutParser implements ResumableParser {
       totalCost: this.totalCost,
       pricedEvents: this.pricedEvents,
       eventCount: this.eventCount,
-      promptCount: this.promptCount
+      promptCount: this.promptCount,
+      lastCumulativeUsage: this.lastCumulativeUsage
     };
   }
 
@@ -547,7 +578,11 @@ export class CodexRolloutParser implements ResumableParser {
     // token_count of a session, or one logged after a rate-limit change).
     this.limits.push(...extractRateLimitWindows(record, observedAt));
 
-    const usage = findIncrementalUsage(record);
+    const cumulative = cumulativeUsageKey(record);
+    const repeated = cumulative !== null && cumulative === this.lastCumulativeUsage;
+    if (cumulative !== null) this.lastCumulativeUsage = cumulative;
+
+    const usage = repeated ? null : findIncrementalUsage(record);
     if (usage) {
       const cost = estimateUsageCost(this.currentModel, usage, observedAt);
       // The rollout name, line, and time identify this response on any device.
@@ -665,18 +700,46 @@ function isInside(root: string, file: string): boolean {
   return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
 }
 
-/** Rollouts under `sessions/` and `archived_sessions/` in CODEX_HOME. */
+let warnedAboutZstd = false;
+
+function isRollout(filePath: string): boolean {
+  if (filePath.endsWith('.jsonl')) return true;
+  if (!filePath.endsWith(`.jsonl${COMPRESSED}`)) return false;
+  if (!zstdSupported && !warnedAboutZstd) {
+    warnedAboutZstd = true;
+    console.warn('Compressed Codex sessions (.jsonl.zst) are skipped: reading them needs Node.js 22.15 or newer.');
+  }
+  return zstdSupported;
+}
+
+/**
+ * One file per rollout. While both exist (Codex is compressing it, or resumed
+ * it), the plain file is the current one.
+ */
+function preferUncompressed(files: string[]): string[] {
+  const plain = new Set(files.filter((file) => !file.endsWith(COMPRESSED)).map(codexPartId));
+  return files.filter((file) => !file.endsWith(COMPRESSED) || !plain.has(codexPartId(file)));
+}
+
+/**
+ * Rollouts under `sessions/` and `archived_sessions/` in CODEX_HOME, including
+ * the ones Codex has since compressed.
+ */
 export function codexSessionSource(codexHome = codexHomeDirectory()): SessionSource {
   const roots = [path.join(codexHome, 'sessions'), path.join(codexHome, 'archived_sessions')];
   return {
     label: 'Codex',
     parserVersion: CODEX_PARSER_VERSION,
-    listFiles: async () => (
-      await Promise.all(roots.map((root) => listFilesRecursive(root, (_full, name) => name.endsWith('.jsonl'))))
-    ).flat(),
+    listFiles: async () => preferUncompressed((
+      await Promise.all(roots.map((root) => listFilesRecursive(root, (_full, name) => isRollout(name))))
+    ).flat()),
     watchRoots: () => roots,
-    accepts: (file) => file.endsWith('.jsonl') && roots.some((root) => isInside(root, file)),
-    createParser: (file, state) => new CodexRolloutParser(file, codexPartId(file), state),
+    accepts: (file) =>
+      roots.some((root) => isInside(root, file)) &&
+      isRollout(file) &&
+      (!file.endsWith(COMPRESSED) || !fs.existsSync(uncompressedPath(file))),
+    // Rows keep naming the plain file, so compressing a rollout changes nothing stored.
+    createParser: (file, state) => new CodexRolloutParser(uncompressedPath(file), codexPartId(file), state),
     candidatePartIds: (file) => [codexPartId(file)]
   };
 }

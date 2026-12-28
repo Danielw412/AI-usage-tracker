@@ -186,3 +186,40 @@ test('keeps quota samples from records that carry no token usage', async () => {
     cleanup();
   }
 });
+
+test('counts a token_count logged twice once, and ignores one that only reports the context size', async () => {
+  const at = (second: number) => `2026-11-27T01:00:${String(second).padStart(2, '0')}.000Z`;
+  const count = (second: number, last: Record<string, number>, total: Record<string, number>, usedPercent: number) => ({
+    timestamp: at(second),
+    type: 'event_msg',
+    payload: {
+      type: 'token_count',
+      info: { last_token_usage: last, total_token_usage: total },
+      rate_limits: { limit_id: 'codex', primary: { used_percent: usedPercent, window_minutes: 300, resets_at: 1_795_760_000 } }
+    }
+  });
+  const request = { input_tokens: 1_000, cached_input_tokens: 400, output_tokens: 100, total_tokens: 1_100 };
+  const twice = { input_tokens: 2_000, cached_input_tokens: 800, output_tokens: 200, total_tokens: 2_200 };
+  const { file, cleanup } = writeRollout([
+    { timestamp: at(0), type: 'session_meta', payload: { id: 'thread-counts', cwd: 'C:/repo' } },
+    { timestamp: at(0), type: 'turn_context', payload: { model: 'gpt-5.6-sol' } },
+    count(1, request, request, 10),
+    // Logged again at the start of the next turn: same totals, newer quota.
+    { timestamp: at(2), type: 'turn_context', payload: { model: 'gpt-5.6-sol' } },
+    count(2, request, request, 11),
+    // A second request that happens to use exactly as many tokens is real.
+    count(3, request, twice, 12),
+    // After a compaction only the new context size is reported.
+    count(4, { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, total_tokens: 24_000 }, twice, 12)
+  ]);
+  try {
+    const parsed = await parseSessionFile(file);
+    assert.ok(parsed);
+    assert.deepEqual(parsed.events.map((event) => event.observedAt), [Date.parse(at(1)) / 1000, Date.parse(at(3)) / 1000]);
+    assert.equal(parsed.summary.totalTokens, 2_200);
+    // The repeated record still carries a quota sample worth keeping.
+    assert.deepEqual(parsed.limits.map((limit) => limit.usedPercent), [10, 11, 12, 12]);
+  } finally {
+    cleanup();
+  }
+});

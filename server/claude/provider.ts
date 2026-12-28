@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { readClaudeCredentialStatus } from './credentials.js';
 import { readClaudeConfigJson, readLiveClaudeSessions, readStatuslineSamples } from './localState.js';
@@ -23,7 +24,7 @@ import {
   type Provider,
   type ProviderRuntime
 } from '../providers.js';
-import { createSessionScanner } from '../sessionScan.js';
+import { createSessionScanner, type ScanResult } from '../sessionScan.js';
 import type { AccountSummary, DashboardOverview, RateLimitWindow } from '../types.js';
 import { listWindows, windowDetail } from '../windows.js';
 
@@ -46,6 +47,8 @@ export interface ClaudeProviderConfig {
 const HISTORY_KEYS = { fiveHour: [CLAUDE_FIVE_HOUR_KEY], sevenDay: [CLAUDE_SEVEN_DAY_KEY] };
 const STATUSLINE_OFFSET_META = 'claude_statusline_offset';
 const CACHED_UTILIZATION_META = 'claude_cached_utilization_at';
+/** Set once copies stored before parser version 6 were cleaned up. */
+const COPIES_CLEANED_META = 'claude_copies_cleaned';
 const MIN_BACKOFF_MS = 5 * 60_000;
 const MAX_BACKOFF_MS = 30 * 60_000;
 /** A stale current window is still shown, but its age is called out. */
@@ -79,7 +82,10 @@ export function createClaudeProvider(config: ClaudeProviderConfig): Provider {
     source: claudeSessionSource(),
     watch: runtime.watchSessions,
     onScanned: (result, kind) => {
-      if (kind === 'full') void refreshLiveNames();
+      if (kind === 'full') {
+        removeOldCopies(result);
+        void refreshLiveNames();
+      }
       if (debugEnabled() && (kind === 'full' || result.updated > 0)) {
         console.log(
           `Claude ${kind} scan: ${result.scanned} files, ${result.incremental} resumed, ${result.full} parsed in full, ${result.errors} errors`
@@ -101,6 +107,16 @@ export function createClaudeProvider(config: ClaudeProviderConfig): Provider {
   });
   const timers: NodeJS.Timeout[] = [];
   let started = false;
+
+  /** Once every transcript was read by the current parser, drop what older builds counted twice. */
+  function removeOldCopies(scan: ScanResult): void {
+    if (scan.scanned === 0 || scan.errors > 0 || store.getMeta(COPIES_CLEANED_META) !== null) return;
+    const removed = store.removeOrphanedCopies((file) => fs.existsSync(file));
+    store.setMeta(COPIES_CLEANED_META, String(Math.floor(Date.now() / 1000)));
+    if (removed.events > 0) {
+      console.log(`Removed ${removed.events} Claude Code responses that were counted twice in continued sessions.`);
+    }
+  }
 
   function storeSnapshot(value: ClaudeUsageSnapshot): void {
     const windows: RateLimitWindow[] = [];

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { cleanDisplayText } from './messageText.js';
-import { estimateUsageCost } from './pricing.js';
+import { estimateUsageCost, findPricing } from './pricing.js';
 import { ensureSchema, type LegacyPartRow } from './schema.js';
 import {
   sampleRecordKey,
@@ -470,7 +470,7 @@ export function createUsageStore(options: UsageStoreOptions) {
     if (previousDeviceId) {
       db.exec('BEGIN IMMEDIATE;');
       try {
-        for (const table of ['session_parts', 'session_part_token_events', 'prompt_metrics', 'rate_limit_snapshots']) {
+        for (const table of ['session_parts', 'session_part_token_events', 'event_copies', 'prompt_metrics', 'rate_limit_snapshots']) {
           db.prepare(`UPDATE ${table} SET device_id = ? WHERE device_id = ?`).run(localDeviceId, previousDeviceId);
         }
         // Cached window results name the devices they split usage between.
@@ -832,22 +832,49 @@ export function createUsageStore(options: UsageStoreOptions) {
   `);
   const updateEventStatement = db.prepare(`
     UPDATE session_part_token_events SET
-      thread_id = ?, part_kind = ?, observed_at = ?, model = ?, input_tokens = ?, cached_input_tokens = ?,
+      part_id = ?, thread_id = ?, part_kind = ?, observed_at = ?, model = ?, input_tokens = ?, cached_input_tokens = ?,
       cache_write_input_tokens = ?, cache_write_1h_input_tokens = ?, output_tokens = ?,
       reasoning_output_tokens = ?, total_tokens = ?, estimated_cost_usd = ?, written_at = ?
     WHERE event_key = ?
   `);
   const deleteEventStatement = db.prepare('DELETE FROM session_part_token_events WHERE event_key = ?');
 
+  const insertCopyStatement = db.prepare(`
+    INSERT OR REPLACE INTO event_copies (event_key, device_id, part_id, payload) VALUES (?, ?, ?, ?)
+  `);
+  const deleteDeviceCopiesStatement = db.prepare('DELETE FROM event_copies WHERE event_key = ? AND device_id = ?');
+  const deletePartCopiesStatement = db.prepare('DELETE FROM event_copies WHERE part_id = ? AND device_id = ?');
+  const nextCopyStatement = db.prepare(`
+    SELECT rowid, device_id AS deviceId, payload FROM event_copies WHERE event_key = ? ORDER BY rowid LIMIT 1
+  `);
+
+  /** The owner of an event dropped it: count it for the next chat that holds a copy. */
+  function promoteCopy(eventId: string): void {
+    const copy = nextCopyStatement.get(eventId) as { rowid: number; deviceId: string; payload: string } | undefined;
+    if (!copy) return;
+    db.prepare('DELETE FROM event_copies WHERE rowid = ?').run(copy.rowid);
+    const event = JSON.parse(copy.payload) as SyncEventData;
+    writeEvent({
+      ...event,
+      // Its price may only have become known after the copy was set aside.
+      estimatedApiCostUsd: event.estimatedApiCostUsd ?? estimateUsageCost(event.model, event, event.observedAt)
+    }, copy.deviceId, null);
+  }
+
   /**
-   * Insert or update one event. The first device (and part) to report an event
-   * owns it; the same event reported again from elsewhere, for example a
-   * transcript copied between machines, is not counted a second time.
+   * Insert or update one event. The first chat (and device) to report an event
+   * owns it; the same event reported again from elsewhere, for example by a
+   * transcript that was copied into a continued session or to another machine,
+   * is only remembered as a copy and not counted a second time.
+   *
+   * `uploaded`: the record comes from a collector, which has already settled
+   * which of its own chats owns the event, so a different part is a move.
    */
   function writeEvent(
     event: SyncEventData,
     deviceId: string,
-    known?: EventRow | null
+    known?: EventRow | null,
+    uploaded = false
   ): 'inserted' | 'updated' | 'unchanged' | 'foreign' {
     const existing = known === undefined
       ? (selectEventStatement.get(event.eventId) as EventRow | undefined) ?? null
@@ -864,10 +891,15 @@ export function createUsageStore(options: UsageStoreOptions) {
       enqueue('event', event.eventId, event, event.partId, event.observedAt);
       return 'inserted';
     }
-    if (existing.deviceId !== deviceId || existing.partId !== event.partId) return 'foreign';
-    if (eventSignature(existing) === eventSignature(event)) return 'unchanged';
+    const moved = existing.partId !== event.partId;
+    if (existing.deviceId !== deviceId || (moved && !uploaded)) {
+      if (uploaded) deleteDeviceCopiesStatement.run(event.eventId, deviceId);
+      insertCopyStatement.run(event.eventId, deviceId, event.partId, JSON.stringify(event));
+      return 'foreign';
+    }
+    if (!moved && eventSignature(existing) === eventSignature(event)) return 'unchanged';
     updateEventStatement.run(
-      event.threadId, event.partKind, event.observedAt, event.model, event.inputTokens,
+      event.partId, event.threadId, event.partKind, event.observedAt, event.model, event.inputTokens,
       event.cachedInputTokens, event.cacheWriteInputTokens ?? 0, event.cacheWrite1hInputTokens ?? 0,
       event.outputTokens, event.reasoningOutputTokens, event.totalTokens, event.estimatedApiCostUsd, now,
       event.eventId
@@ -880,10 +912,14 @@ export function createUsageStore(options: UsageStoreOptions) {
 
   function removeEventRow(eventId: string, deviceId: string, partId: string | null): boolean {
     const existing = (selectEventStatement.get(eventId) as EventRow | undefined) ?? null;
-    if (!existing || existing.deviceId !== deviceId) return false;
+    if (!existing || existing.deviceId !== deviceId) {
+      deleteDeviceCopiesStatement.run(eventId, deviceId);
+      return false;
+    }
     deleteEventStatement.run(eventId);
     touch(existing.observedAt);
     enqueue('remove-event', eventId, { eventId, partId: partId ?? existing.partId }, existing.partId, null);
+    promoteCopy(eventId);
     return true;
   }
 
@@ -962,6 +998,12 @@ export function createUsageStore(options: UsageStoreOptions) {
       SELECT MIN(observed_at) AS first, MAX(observed_at) AS last, COUNT(*) AS events
       FROM session_part_token_events WHERE part_id = ? AND device_id = ?
     `).get(partId, deviceId) as { first: number | null; last: number | null; events: number };
+    deletePartCopiesStatement.run(partId, deviceId);
+    const heldElsewhere = rows<{ eventKey: string }>(db.prepare(`
+      SELECT DISTINCT events.event_key AS eventKey
+      FROM session_part_token_events AS events JOIN event_copies USING (event_key)
+      WHERE events.part_id = ? AND events.device_id = ?
+    `).all(partId, deviceId));
     const events = db.prepare('DELETE FROM session_part_token_events WHERE part_id = ? AND device_id = ?')
       .run(partId, deviceId);
     const prompts = db.prepare('DELETE FROM prompt_metrics WHERE part_id = ? AND device_id = ?').run(partId, deviceId);
@@ -975,6 +1017,7 @@ export function createUsageStore(options: UsageStoreOptions) {
       summariesDirty = true;
       enqueue('remove-part', partId, { partId }, partId, null);
     }
+    for (const { eventKey } of heldElsewhere) promoteCopy(eventKey);
     return changed;
   }
 
@@ -1057,6 +1100,75 @@ export function createUsageStore(options: UsageStoreOptions) {
     return true;
   }
 
+  const promptEventsStatement = db.prepare(`
+    SELECT SUM(total_tokens) AS tokens, SUM(estimated_cost_usd) AS cost,
+           SUM(CASE WHEN estimated_cost_usd IS NULL THEN 1 ELSE 0 END) AS unpriced
+    FROM session_part_token_events
+    WHERE part_id = ? AND device_id = ? AND observed_at BETWEEN ? AND ?
+  `);
+
+  /**
+   * Price a prompt stored without a complete price from the responses that
+   * belong to it. Long-context rates apply per response, so the prompt's own
+   * totals are not enough. Null unless its responses add up to exactly the
+   * prompt's tokens: some may be owned by a chat this one was copied from.
+   */
+  function priceFromEvents(
+    prompt: Pick<SyncPromptData, 'partId' | 'startedAt' | 'completedAt' | 'totalTokens'>,
+    deviceId: string
+  ): Pick<SyncPromptData, 'estimatedApiCostUsd' | 'pricingStatus'> | null {
+    if (prompt.completedAt === null) return null;
+    const sum = promptEventsStatement.get(prompt.partId, deviceId, prompt.startedAt, prompt.completedAt) as {
+      tokens: number | null;
+      cost: number | null;
+      unpriced: number | null;
+    };
+    if (sum.cost === null || sum.tokens !== prompt.totalTokens) return null;
+    return { estimatedApiCostUsd: sum.cost, pricingStatus: sum.unpriced ? 'partial' : 'exact-model-match' };
+  }
+
+  /**
+   * Give a price to stored usage whose model had none when it was indexed, on
+   * every device. Call it when the price list gained models. Changed events
+   * drop the cached quota attribution of their windows, which weighs by cost.
+   * Not queued for the server: it prices what it receives itself.
+   */
+  function repriceUnpriced(): { events: number; prompts: number } {
+    const models = rows<{ model: string }>(db.prepare(
+      'SELECT DISTINCT model FROM session_part_token_events WHERE estimated_cost_usd IS NULL'
+    ).all()).map((row) => row.model).filter((model) => findPricing(model) !== null);
+    if (models.length === 0) return { events: 0, prompts: 0 };
+    return transaction(() => {
+      const unpriced = db.prepare(`
+        SELECT ${EVENT_COLUMNS} FROM session_part_token_events WHERE estimated_cost_usd IS NULL AND model = ?
+      `);
+      const setEventCost = db.prepare('UPDATE session_part_token_events SET estimated_cost_usd = ? WHERE event_key = ?');
+      let events = 0;
+      for (const model of models) {
+        for (const row of rows<EventRow>(unpriced.all(model))) {
+          const cost = estimateUsageCost(model, row, row.observedAt);
+          if (cost === null) continue;
+          setEventCost.run(cost, row.eventKey);
+          touch(row.observedAt);
+          events += 1;
+        }
+      }
+      const setPromptCost = db.prepare(
+        'UPDATE prompt_metrics SET estimated_cost_usd = ?, pricing_status = ? WHERE prompt_id = ?'
+      );
+      let prompts = 0;
+      for (const row of rows<PromptRow>(db.prepare(`
+        SELECT ${PROMPT_COLUMNS} FROM prompt_metrics WHERE pricing_status <> 'exact-model-match'
+      `).all())) {
+        const price = priceFromEvents(row, row.deviceId);
+        if (!price || price.estimatedApiCostUsd === row.estimatedApiCostUsd) continue;
+        setPromptCost.run(price.estimatedApiCostUsd, price.pricingStatus, row.promptId);
+        prompts += 1;
+      }
+      return { events, prompts };
+    });
+  }
+
   /**
    * Make the stored rows for one part exactly match a fresh full parse: add and
    * update what the parse produced, delete what it no longer contains.
@@ -1069,6 +1181,8 @@ export function createUsageStore(options: UsageStoreOptions) {
       rows<EventRow>(selectPartEventsStatement.all(partId, localDeviceId)).map((row) => [row.eventKey, row])
     );
     const seenEvents = new Set<string>();
+    // Written again below for every event some other chat still owns.
+    deletePartCopiesStatement.run(partId, localDeviceId);
     for (const event of part.events) {
       seenEvents.add(event.eventKey);
       const result = writeEvent(eventData(event, part.summary), localDeviceId, existingEvents.get(event.eventKey));
@@ -1219,6 +1333,96 @@ export function createUsageStore(options: UsageStoreOptions) {
     });
   }
 
+  /**
+   * Remove double-counted events left by builds that gave every copy of a
+   * Claude message its own id. Transcripts that still exist are fixed by
+   * re-indexing them, so run this after such a scan: what remains are chats
+   * whose file is gone, while a continuation still holds the same messages.
+   * Their rows no longer say which message they came from, but two different
+   * messages do not match in model, every token count, and time. (The last
+   * message before the copy can be a second or two apart in the two files.)
+   * Three matches between two chats are required on top, so a coincidence
+   * cannot remove usage.
+   */
+  function removeOrphanedCopies(fileExists: (sourceFile: string) => boolean): { events: number; parts: number } {
+    const MIN_SHARED = 3;
+    const MAX_SECONDS_APART = 5;
+    interface CopyRow { eventKey: string; partId: string; observedAt: number; fingerprint: string }
+    // Runs of rows with equal token counts, close together in time.
+    const groups: CopyRow[][] = [];
+    const eventsInPart = new Map<string, number>();
+    for (const row of rows<CopyRow>(db.prepare(`
+      SELECT event_key AS eventKey, part_id AS partId, observed_at AS observedAt,
+             model || '|' || input_tokens || '|' || cached_input_tokens || '|' ||
+             cache_write_input_tokens || '|' || cache_write_1h_input_tokens || '|' || output_tokens || '|' ||
+             reasoning_output_tokens AS fingerprint
+      FROM session_part_token_events WHERE device_id = ?
+      ORDER BY fingerprint, observed_at
+    `).all(localDeviceId))) {
+      const previous = groups.at(-1)?.at(-1);
+      if (previous?.fingerprint === row.fingerprint && row.observedAt - previous.observedAt <= MAX_SECONDS_APART) {
+        groups.at(-1)!.push(row);
+      } else {
+        groups.push([row]);
+      }
+      eventsInPart.set(row.partId, (eventsInPart.get(row.partId) ?? 0) + 1);
+    }
+
+    const onDisk = new Map(rows<{ partId: string; sourceFile: string }>(db.prepare(
+      'SELECT part_id AS partId, source_file AS sourceFile FROM session_parts WHERE device_id = ?'
+    ).all(localDeviceId)).map((row) => [row.partId, fileExists(row.sourceFile.replace(/#sidechain$/, ''))]));
+    // The chat that keeps a shared message: one that still has its file, then the longer one.
+    const better = (a: string, b: string): number =>
+      Number(onDisk.get(b) ?? false) - Number(onDisk.get(a) ?? false) ||
+      (eventsInPart.get(b) ?? 0) - (eventsInPart.get(a) ?? 0) ||
+      (a < b ? -1 : 1);
+
+    const candidates: Array<CopyRow & { keeper: string }> = [];
+    const shared = new Map<string, number>();
+    const pairKey = (keeper: string, other: string): string => `${keeper}\0${other}`;
+    for (const group of groups) {
+      const parts = [...new Set(group.map((row) => row.partId))].sort(better);
+      const [keeper] = parts;
+      for (const other of parts.slice(1)) {
+        shared.set(pairKey(keeper, other), (shared.get(pairKey(keeper, other)) ?? 0) + 1);
+      }
+      for (const row of group) {
+        if (row.partId !== keeper && !onDisk.get(row.partId)) candidates.push({ ...row, keeper });
+      }
+    }
+    const extra = candidates.filter((row) => (shared.get(pairKey(row.keeper, row.partId)) ?? 0) >= MIN_SHARED);
+    if (extra.length === 0) return { events: 0, parts: 0 };
+
+    let parts = 0;
+    transaction(() => {
+      const keepers = new Map<string, Set<string>>();
+      for (const row of extra) {
+        removeEventRow(row.eventKey, localDeviceId, row.partId);
+        keepers.set(row.partId, (keepers.get(row.partId) ?? new Set()).add(row.keeper));
+      }
+      const remaining = db.prepare('SELECT 1 FROM session_part_token_events WHERE part_id = ? LIMIT 1');
+      const copiedPrompts = db.prepare(`
+        SELECT copy.prompt_id AS promptId
+        FROM prompt_metrics AS copy JOIN prompt_metrics AS kept
+          ON kept.part_id = ? AND kept.started_at = copy.started_at AND kept.prompt_text = copy.prompt_text
+        WHERE copy.part_id = ? AND copy.device_id = ?
+      `);
+      for (const [partId, kept] of keepers) {
+        if (!remaining.get(partId)) {
+          removePartRows(partId, localDeviceId);
+          parts += 1;
+          continue;
+        }
+        for (const keeper of kept) {
+          for (const { promptId } of rows<{ promptId: string }>(copiedPrompts.all(keeper, partId, localDeviceId))) {
+            removePromptRow(promptId, localDeviceId);
+          }
+        }
+      }
+    });
+    return { events: extra.length, parts };
+  }
+
   // ---------------------------------------------------------------------------
   // Chat metadata
   // ---------------------------------------------------------------------------
@@ -1316,14 +1520,23 @@ export function createUsageStore(options: UsageStoreOptions) {
         switch (record.kind) {
           case 'event': {
             const priced = estimateUsageCost(record.data.model, record.data, record.data.observedAt);
-            writeEvent({ ...record.data, estimatedApiCostUsd: priced ?? record.data.estimatedApiCostUsd }, deviceId);
+            writeEvent(
+              { ...record.data, estimatedApiCostUsd: priced ?? record.data.estimatedApiCostUsd },
+              deviceId,
+              undefined,
+              true
+            );
             break;
           }
           case 'part':
             writePart(record.data, deviceId);
             break;
           case 'prompt':
-            writePrompt(record.data, deviceId);
+            writePrompt({
+              ...record.data,
+              // A collector may not know the price of a new model yet.
+              ...(record.data.pricingStatus === 'exact-model-match' ? {} : priceFromEvents(record.data, deviceId))
+            }, deviceId);
             break;
           case 'thread':
             upsertMetadataRows([record.data]);
@@ -2131,6 +2344,8 @@ export function createUsageStore(options: UsageStoreOptions) {
     applyFileIndex,
     replaceThreadData,
     removeSessionParts,
+    removeOrphanedCopies,
+    repriceUnpriced,
     upsertThreadMetadata,
     ingestRemoteRecords,
     readOutbox,

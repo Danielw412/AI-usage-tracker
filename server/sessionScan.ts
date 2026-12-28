@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { IndexedPart, LocalFileRecord, ThreadMetadataInput, UsageStore } from './db.js';
 import { watchDirectories, type DirectoryWatcher } from './sessionWatch.js';
+import { readZstdFile } from './zstd.js';
 
 /** One session part recovered from a local log file. */
 export type ParsedSessionPart = IndexedPart;
@@ -70,6 +71,11 @@ export interface SessionSource {
 const HEAD_BYTES = 4096;
 const ANCHOR_BYTES = 256;
 const READ_CHUNK_BYTES = 1 << 20;
+
+/** Compressed logs are finished; they are always read whole, never resumed. */
+function isCompressed(filePath: string): boolean {
+  return filePath.endsWith('.zst');
+}
 
 export async function listFilesRecursive(
   root: string,
@@ -141,10 +147,12 @@ export async function feedFile(
   start: number,
   parser: ResumableParser
 ): Promise<{ offset: number; state: unknown }> {
-  const stream = fs.createReadStream(filePath, { start, highWaterMark: READ_CHUNK_BYTES });
+  const stream: AsyncIterable<Buffer> = isCompressed(filePath)
+    ? readZstdFile(filePath)
+    : fs.createReadStream(filePath, { start, highWaterMark: READ_CHUNK_BYTES });
   let pending: Buffer = Buffer.alloc(0);
   let offset = start;
-  for await (const chunk of stream as AsyncIterable<Buffer>) {
+  for await (const chunk of stream) {
     const data = pending.length > 0 ? Buffer.concat([pending, chunk]) : chunk;
     let lineStart = 0;
     let newline = data.indexOf(0x0a, lineStart);
@@ -282,6 +290,8 @@ async function indexFully(store: UsageStore, source: SessionSource, filePath: st
   const { offset, state } = await feedFile(filePath, 0, parser);
   const output = await parser.finish();
   const superseded = output.parts !== null && output.parts.length === 0;
+  // A superseded or compressed file is always parsed in full if it changes again.
+  const resumable = !superseded && !isCompressed(filePath);
   const dependsOn = output.dependsOn ?? null;
   store.applyFileIndex(filePath, {
     mode: 'full',
@@ -293,12 +303,11 @@ async function indexFully(store: UsageStore, source: SessionSource, filePath: st
       sizeBytes: stat.size,
       parserVersion: source.parserVersion,
       status: superseded ? 'superseded' : output.parts === null ? 'empty' : 'indexed',
-      // A superseded file is always parsed in full if it changes again.
-      tailOffset: superseded ? null : offset,
-      tailState: superseded ? null : JSON.stringify(state),
-      ...(superseded
-        ? { headLength: null, headHash: null, anchorHash: null }
-        : await fileFingerprint(filePath, offset)),
+      tailOffset: resumable ? offset : null,
+      tailState: resumable ? JSON.stringify(state) : null,
+      ...(resumable
+        ? await fileFingerprint(filePath, offset)
+        : { headLength: null, headHash: null, anchorHash: null }),
       dependsOn,
       dependsStat: dependsOn ? await statSignature(dependsOn) : null
     }
@@ -380,6 +389,9 @@ export function createSessionScanner(options: SessionScannerOptions): SessionSca
         requestedFiles.clear();
         const startedAt = Math.floor(Date.now() / 1000);
         const result = await scanAllSessions(store, source);
+        // Covers prices added to config/pricing.json while the tracker was
+        // stopped, and usage read just as a new price list arrived.
+        store.repriceUnpriced();
         lastFull = startedAt;
         ensureWatcher();
         options.onScanned?.(result, 'full');

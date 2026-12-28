@@ -2,12 +2,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import zlib from 'node:zlib';
 import { claudeSessionSource } from './claude/sessionLogs.js';
 import { createUsageStore, type UsageStore } from './db.js';
 import { indexSessionFile, scanAllSessions, type SessionSource } from './sessionScan.js';
 import { codexSessionSource } from './sessionLogs.js';
 import { baseTime, removeDir, tempDir } from './testSupport.js';
 import type { ProviderId } from './types.js';
+import { zstdSupported } from './zstd.js';
 
 const iso = (seconds: number) => new Date(seconds * 1000).toISOString();
 
@@ -117,6 +119,33 @@ test('a growing Codex rollout indexed incrementally matches a full parse, includ
   }
 });
 
+test('a token_count repeated after the last scan is still recognised when parsing resumes', async () => {
+  const directory = tempDir('incremental-repeat');
+  const target = store(directory, 'store');
+  try {
+    const home = path.join(directory, 'codex');
+    const source = codexSessionSource(home);
+    const file = path.join(home, 'sessions', 'rollout-2026-09-20T10-30-00-repeat.jsonl');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const start = baseTime(1);
+    const usage = { input_tokens: 800, cached_input_tokens: 300, output_tokens: 50, total_tokens: 850 };
+    const count = (at: number) => ({
+      timestamp: iso(at),
+      type: 'event_msg',
+      payload: { type: 'token_count', info: { last_token_usage: usage, total_token_usage: usage } }
+    });
+    fs.writeFileSync(file, `${lines([...codexHeader(start, 'thread-repeat'), count(start + 5)])}\n`);
+    await indexSessionFile(target, source, file);
+    fs.appendFileSync(file, `${lines([count(start + 60)])}\n`);
+    assert.equal(await indexSessionFile(target, source, file), 'incremental');
+    assert.equal(snapshot(target).events.length, 1);
+    assert.equal(target.getTokenTotals().totalTokens, 850);
+  } finally {
+    target.close();
+    removeDir(directory);
+  }
+});
+
 test('a truncated or replaced rollout, or a new parser version, is parsed again from the start', async () => {
   const directory = tempDir('incremental-replaced');
   const target = store(directory, 'store');
@@ -172,6 +201,88 @@ test('a rollout moved into archived_sessions is not counted twice', async () => 
     assert.equal(after.totalTokens, before.totalTokens);
     assert.equal(after.threads, 1);
     assert.equal(target.getThreadSummaries()[0].partCount, 1);
+  } finally {
+    target.close();
+    removeDir(directory);
+  }
+});
+
+test('a compressed rollout is read whole and matches its plain copy', { skip: !zstdSupported }, async () => {
+  const directory = tempDir('incremental-zstd');
+  const plain = store(directory, 'plain');
+  const compressed = store(directory, 'compressed');
+  try {
+    const start = baseTime(1);
+    const name = 'rollout-2026-09-20T13-00-00-zstd.jsonl';
+    const first = Buffer.from(`${lines([...codexHeader(start, 'thread-zstd'), ...codexRecords(start, 0, 9)])}\n`);
+    const second = Buffer.from(`${lines(codexRecords(start, 9, 20))}\n`);
+    const homes = { plain: path.join(directory, 'plain-home'), compressed: path.join(directory, 'compressed-home') };
+    const plainFile = path.join(homes.plain, 'sessions', name);
+    const compressedFile = path.join(homes.compressed, 'sessions', `${name}.zst`);
+    for (const file of [plainFile, compressedFile]) fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(plainFile, Buffer.concat([first, second]));
+    // Two frames with a skippable one between them, split in the middle of a line:
+    // Node's decoder on its own would stop after the first.
+    const whole = Buffer.concat([first, second]);
+    const cut = first.length + 40;
+    const skippable = Buffer.from([0x50, 0x2a, 0x4d, 0x18, 3, 0, 0, 0, 1, 2, 3]);
+    const archive = Buffer.concat([
+      zlib.zstdCompressSync(whole.subarray(0, cut)),
+      skippable,
+      zlib.zstdCompressSync(whole.subarray(cut), { params: { [zlib.constants.ZSTD_c_checksumFlag]: 1 } })
+    ]);
+    fs.writeFileSync(compressedFile, archive);
+
+    await scanAllSessions(plain, codexSessionSource(homes.plain));
+    const result = await scanAllSessions(compressed, codexSessionSource(homes.compressed));
+    assert.deepEqual([result.scanned, result.full, result.errors], [1, 1, 0]);
+    assert.deepEqual(snapshot(compressed), snapshot(plain));
+    assert.equal(snapshot(compressed).events.length, 20);
+    assert.equal(await indexSessionFile(compressed, codexSessionSource(homes.compressed), compressedFile), 'skipped');
+
+    // A half-written archive is an error, not a shorter log: stored rows stay.
+    for (const length of [archive.length - 5, archive.length - 30, 60, 2]) {
+      fs.writeFileSync(compressedFile, archive.subarray(0, length));
+      const broken = await scanAllSessions(compressed, codexSessionSource(homes.compressed));
+      assert.equal(broken.errors, 1, `cut to ${length} bytes`);
+      assert.equal(snapshot(compressed).events.length, 20);
+    }
+  } finally {
+    plain.close();
+    compressed.close();
+    removeDir(directory);
+  }
+});
+
+test('compressing an indexed rollout changes nothing, and a plain copy wins over a stale archive', { skip: !zstdSupported }, async () => {
+  const directory = tempDir('incremental-compress');
+  const target = createUsageStore({ file: 'store.sqlite', provider: 'codex', dataDir: directory, deviceId: 'device', outbox: true });
+  try {
+    const home = path.join(directory, 'codex');
+    const source = codexSessionSource(home);
+    const file = path.join(home, 'sessions', 'rollout-2026-09-20T14-00-00-pack.jsonl');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const start = baseTime(1);
+    fs.writeFileSync(file, `${lines([...codexHeader(start, 'thread-pack'), ...codexRecords(start, 0, 8)])}\n`);
+    await scanAllSessions(target, source);
+    const before = snapshot(target);
+    target.ackOutbox(target.readOutbox(10_000).map((record) => record.seq));
+
+    const archive = `${file}.zst`;
+    fs.writeFileSync(archive, zlib.zstdCompressSync(fs.readFileSync(file)));
+    assert.equal(source.accepts(archive), false, 'the plain file is still there');
+    assert.deepEqual(await source.listFiles(), [file]);
+    fs.rmSync(file);
+    assert.equal(source.accepts(archive), true);
+    await scanAllSessions(target, source);
+    assert.deepEqual(snapshot(target), before);
+    assert.equal(target.outboxStats().pending, 0, 'nothing to send again');
+
+    // Codex unpacks a session it resumes; the archive then lags behind.
+    fs.writeFileSync(file, `${lines([...codexHeader(start, 'thread-pack'), ...codexRecords(start, 0, 12)])}\n`);
+    const upgraded: SessionSource = { ...source, parserVersion: `${source.parserVersion}-next` };
+    await scanAllSessions(target, upgraded);
+    assert.equal(snapshot(target).events.length, 12);
   } finally {
     target.close();
     removeDir(directory);

@@ -67,3 +67,16 @@ test('sync privacy is full unless usage-only is asked for', () => {
     removeDir(directory);
   }
 });
+
+test('model prices are downloaded everywhere but on collectors, unless told otherwise', () => {
+  const directory = tempDir('config-prices');
+  const collector = { DATA_DIR: directory, TRACKER_ROLE: 'collector', CENTRAL_URL: 'http://server:8893', SYNC_SECRET: 'secret' };
+  try {
+    assert.equal(loadTrackerConfig({ DATA_DIR: directory }).priceUpdates, true);
+    assert.equal(loadTrackerConfig({ DATA_DIR: directory, PRICE_UPDATES: 'false' }).priceUpdates, false);
+    assert.equal(loadTrackerConfig(collector).priceUpdates, false);
+    assert.equal(loadTrackerConfig({ ...collector, PRICE_UPDATES: 'true' }).priceUpdates, true);
+  } finally {
+    removeDir(directory);
+  }
+});
