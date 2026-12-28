@@ -67,6 +67,8 @@ export interface TrackerConfig {
   watchSessions: boolean;
   /** Poll account-level quota, account details, and cloud tasks. */
   quotaPolling: boolean;
+  /** Download prices for models `config/pricing.json` does not list. */
+  priceUpdates: boolean;
   network: NetworkSettings;
   sync: SyncSettings;
 }
@@ -204,6 +206,8 @@ export function loadTrackerConfig(env: NodeJS.ProcessEnv = process.env): Tracker
     dataDir,
     watchSessions: flagEnv(env, 'WATCH_SESSIONS', true),
     quotaPolling: flagEnv(env, 'QUOTA_POLLING', role !== 'collector'),
+    // The server prices everything collectors send, so they need no list of their own.
+    priceUpdates: flagEnv(env, 'PRICE_UPDATES', role !== 'collector'),
     network: {
       port: parsePort(env.PORT),
       host: env.HOST?.trim() || '127.0.0.1',

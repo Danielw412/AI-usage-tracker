@@ -5,6 +5,7 @@ import './codex/normalize.test.js';
 import './codex/localThreadMetadata.test.js';
 import './codex/binary.test.js';
 import './pricing.test.js';
+import './priceFeed.test.js';
 import './sessionLogs.test.js';
 import './claude/normalize.test.js';
 import './claude/messageText.test.js';

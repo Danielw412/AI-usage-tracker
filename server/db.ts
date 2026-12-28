@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { cleanDisplayText } from './messageText.js';
-import { estimateUsageCost } from './pricing.js';
+import { estimateUsageCost, findPricing } from './pricing.js';
 import { ensureSchema, type LegacyPartRow } from './schema.js';
 import {
   sampleRecordKey,
@@ -1100,6 +1100,75 @@ export function createUsageStore(options: UsageStoreOptions) {
     return true;
   }
 
+  const promptEventsStatement = db.prepare(`
+    SELECT SUM(total_tokens) AS tokens, SUM(estimated_cost_usd) AS cost,
+           SUM(CASE WHEN estimated_cost_usd IS NULL THEN 1 ELSE 0 END) AS unpriced
+    FROM session_part_token_events
+    WHERE part_id = ? AND device_id = ? AND observed_at BETWEEN ? AND ?
+  `);
+
+  /**
+   * Price a prompt stored without a complete price from the responses that
+   * belong to it. Long-context rates apply per response, so the prompt's own
+   * totals are not enough. Null unless its responses add up to exactly the
+   * prompt's tokens: some may be owned by a chat this one was copied from.
+   */
+  function priceFromEvents(
+    prompt: Pick<SyncPromptData, 'partId' | 'startedAt' | 'completedAt' | 'totalTokens'>,
+    deviceId: string
+  ): Pick<SyncPromptData, 'estimatedApiCostUsd' | 'pricingStatus'> | null {
+    if (prompt.completedAt === null) return null;
+    const sum = promptEventsStatement.get(prompt.partId, deviceId, prompt.startedAt, prompt.completedAt) as {
+      tokens: number | null;
+      cost: number | null;
+      unpriced: number | null;
+    };
+    if (sum.cost === null || sum.tokens !== prompt.totalTokens) return null;
+    return { estimatedApiCostUsd: sum.cost, pricingStatus: sum.unpriced ? 'partial' : 'exact-model-match' };
+  }
+
+  /**
+   * Give a price to stored usage whose model had none when it was indexed, on
+   * every device. Call it when the price list gained models. Changed events
+   * drop the cached quota attribution of their windows, which weighs by cost.
+   * Not queued for the server: it prices what it receives itself.
+   */
+  function repriceUnpriced(): { events: number; prompts: number } {
+    const models = rows<{ model: string }>(db.prepare(
+      'SELECT DISTINCT model FROM session_part_token_events WHERE estimated_cost_usd IS NULL'
+    ).all()).map((row) => row.model).filter((model) => findPricing(model) !== null);
+    if (models.length === 0) return { events: 0, prompts: 0 };
+    return transaction(() => {
+      const unpriced = db.prepare(`
+        SELECT ${EVENT_COLUMNS} FROM session_part_token_events WHERE estimated_cost_usd IS NULL AND model = ?
+      `);
+      const setEventCost = db.prepare('UPDATE session_part_token_events SET estimated_cost_usd = ? WHERE event_key = ?');
+      let events = 0;
+      for (const model of models) {
+        for (const row of rows<EventRow>(unpriced.all(model))) {
+          const cost = estimateUsageCost(model, row, row.observedAt);
+          if (cost === null) continue;
+          setEventCost.run(cost, row.eventKey);
+          touch(row.observedAt);
+          events += 1;
+        }
+      }
+      const setPromptCost = db.prepare(
+        'UPDATE prompt_metrics SET estimated_cost_usd = ?, pricing_status = ? WHERE prompt_id = ?'
+      );
+      let prompts = 0;
+      for (const row of rows<PromptRow>(db.prepare(`
+        SELECT ${PROMPT_COLUMNS} FROM prompt_metrics WHERE pricing_status <> 'exact-model-match'
+      `).all())) {
+        const price = priceFromEvents(row, row.deviceId);
+        if (!price || price.estimatedApiCostUsd === row.estimatedApiCostUsd) continue;
+        setPromptCost.run(price.estimatedApiCostUsd, price.pricingStatus, row.promptId);
+        prompts += 1;
+      }
+      return { events, prompts };
+    });
+  }
+
   /**
    * Make the stored rows for one part exactly match a fresh full parse: add and
    * update what the parse produced, delete what it no longer contains.
@@ -1463,7 +1532,11 @@ export function createUsageStore(options: UsageStoreOptions) {
             writePart(record.data, deviceId);
             break;
           case 'prompt':
-            writePrompt(record.data, deviceId);
+            writePrompt({
+              ...record.data,
+              // A collector may not know the price of a new model yet.
+              ...(record.data.pricingStatus === 'exact-model-match' ? {} : priceFromEvents(record.data, deviceId))
+            }, deviceId);
             break;
           case 'thread':
             upsertMetadataRows([record.data]);
@@ -2272,6 +2345,7 @@ export function createUsageStore(options: UsageStoreOptions) {
     replaceThreadData,
     removeSessionParts,
     removeOrphanedCopies,
+    repriceUnpriced,
     upsertThreadMetadata,
     ingestRemoteRecords,
     readOutbox,

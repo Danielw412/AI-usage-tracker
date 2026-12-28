@@ -2,7 +2,7 @@
 
 A local AI Usage Tracker for quota windows, token history, API-equivalent token cost, and estimated model efficiency for two coding agents: **OpenAI Codex** and **Anthropic Claude Code**. A switch in the top bar flips the whole page between them.
 
-AI Usage Tracker runs entirely on your own machines. For Codex it starts `codex app-server`, reads account-level quota information, and scans local Codex session logs. For Claude Code it asks the same usage endpoint that Claude Code's `/usage` screen uses, and scans the local session transcripts Claude Code writes. Each provider keeps its own SQLite history.
+AI Usage Tracker runs entirely on your own machines. For Codex it starts `codex app-server`, reads account-level quota information, and scans local Codex session logs. For Claude Code it asks the same usage endpoint that Claude Code's `/usage` screen uses, and scans the local session transcripts Claude Code writes. Each provider keeps its own SQLite history. The only other thing it fetches is a public list of model prices, once a day (`PRICE_UPDATES=false` turns that off).
 
 It works on one machine, or across several: one central server hosts the dashboard and polls quota, and every other device runs a small collector that forwards its Codex and Claude Code usage events. Quota is then attributed across all devices together. See [Multiple devices](#multiple-devices).
 
@@ -247,6 +247,8 @@ Windows come from the reset history already stored with each quota sample, so th
 
 The first start of this version migrates each provider database in place: every existing part, event, prompt, sample, and chat name is kept and stamped with this machine's device id. It then re-indexes the local logs once with the new stable ids (about half a minute for a few gigabytes of Codex logs), which also removes the double counting of Codex rollouts that were indexed both before and after Codex moved them into `archived_sessions`. History whose log files no longer exist is kept as it was. The migration is one-way; keep a copy of `data/` if you might go back to an older build.
 
+A later version that counts tokens differently re-indexes the logs once more on its first start, and corrects what is stored: responses counted twice are removed, and usage without a price gets one. This takes a minute or two and collectors then upload the corrected records. Update the server first, then the collectors.
+
 ### Sync API
 
 All endpoints need the bearer secret and are only mounted when `TRACKER_ROLE=server`.
@@ -277,6 +279,7 @@ Copy `.env.example` to `.env`. Supported values:
 | `SYNC_PRIVACY` | `full` | Collectors: `usage-only` uploads numbers and hashed ids only, no prompts, names, or paths. See [Usage-only sync](#usage-only-sync). |
 | `WATCH_SESSIONS` | `true` | Index transcripts as soon as they change; the periodic scan remains as a safety net. |
 | `QUOTA_POLLING` | `true` (`false` for collectors) | Poll account quota, account details, and cloud tasks. |
+| `PRICE_UPDATES` | `true` (`false` for collectors) | Download prices for models `config/pricing.json` does not list, once a day. See [API-equivalent cost](#api-equivalent-cost). |
 | `HOST` | `127.0.0.1` | Address to listen on. A private address such as the Tailscale IP is served next to `127.0.0.1` and bound once it comes up; `0.0.0.0` listens everywhere. |
 | `ALLOWED_HOSTS` | unset | Extra host names the dashboard answers to (comma-separated, `.example.com` for a domain, `*` for any). IPs, `localhost`, dotless names, and `.local`, `.lan`, `.home.arpa`, `.internal`, `.ts.net` names are always allowed. |
 | `DATA_DIR` | `./data` | Folder for databases, device identity, and sync state. |
@@ -313,7 +316,7 @@ CLAUDE_CONFIG_DIR=C:\Users\YourName\.claude
 ai-usage-tracker/
 ├─ .github/workflows/ci.yml    Typecheck, tests, build, and a demo-mode smoke test on Windows and Linux; npm audit
 ├─ config/
-│  └─ pricing.json              API token prices (OpenAI and Anthropic) and model aliases
+│  └─ pricing.json              API token prices that take precedence over the downloaded list, and model aliases
 ├─ scripts/
 │  ├─ claude-statusline-sample.mjs  Optional Claude Code status-line hook that feeds quota samples
 │  ├─ install-autostart.ps1     Windows: registers the sign-in scheduled task
@@ -353,6 +356,7 @@ ai-usage-tracker/
 │  ├─ offline.ts                `npm run offline`: export a device's history to a file, import it on the server
 │  ├─ overview.ts               Assembles the dashboard payload from any provider's store
 │  ├─ pricing.ts                API-equivalent cost calculation
+│  ├─ priceFeed.ts              Downloads prices for models config/pricing.json does not list
 │  ├─ providers.ts              The provider interface and runtime settings
 │  ├─ schema.ts                 Table definitions and the in-place migration of older databases
 │  ├─ security.ts               Host and origin checks, security headers, where to listen
@@ -385,6 +389,7 @@ data/codex-usage.sqlite    Codex events, parts, prompts, samples (and the outbox
 data/claude-usage.sqlite   the same for Claude Code
 data/sync.sqlite           server only: known devices and the server's instance id
 data/device.json           this machine's device id
+data/model-prices.json     downloaded model prices
 ```
 
 Delete a file only when you intentionally want to erase that provider's collected history. The two provider databases never share tables. On the central server they hold every device's events; each row records the device that produced it.
@@ -484,7 +489,11 @@ The calculator separates:
 - cache writes, with separate 5-minute and 1-hour rates when the model has them
 - output tokens
 
-For supported long-context models, a request whose input exceeds the configured threshold uses the configured long-context multiplier. Prices, aliases, and historical rate changes are stored in `config/pricing.json` so they can be updated without changing the application code. Historical session costs are calculated using the rate effective when each token event was recorded. Anthropic prices come from the published Claude API pricing table; Claude 4.6 and later models have no long-context premium.
+For supported long-context models, a request whose input exceeds the configured threshold uses the configured long-context multiplier. Prices, aliases, and historical rate changes are stored in `config/pricing.json` so they can be updated without changing the application code. Historical session costs are calculated using the rate effective when each token event was recorded.
+
+Models that file does not list take their price from [LiteLLM's public price list](https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json) (OpenAI and Anthropic entries only), downloaded once a day and kept in `data/model-prices.json`. When a model gains a price, from either source, usage already stored without one is priced too, on every device, and the quota split of the windows it falls in is recomputed. An entry in `config/pricing.json` always wins, so use it to correct a price. The downloaded list only knows today's prices: to keep a past rate for older usage, add the model to `config/pricing.json` with `priceChanges`.
+
+Anthropic prices in `config/pricing.json` come from the published Claude API pricing table; Claude 4.6 and later models have no long-context premium.
 
 GPT-6.1 Sol is priced at $2 input, $0.10 cached input, $2.50 cache writes, and $10 output per million tokens. Above 272,000 input tokens per request, these rates become $4, $0.20, $5, and $15 respectively. These are [OpenAI's standard API rates](https://developers.openai.com/api/docs/pricing). This update re-indexes existing Codex logs on startup on both collectors and the server, refreshing stored costs and syncing corrected collector records.
 
@@ -512,9 +521,9 @@ Treat these as comparative rather than exact.
 - Unattributed usage includes anything without a log on a tracked device: cloud tasks or sessions, claude.ai chats, devices without a collector, and sessions whose files were removed before they were indexed.
 - Event timestamps come from each device's clock. The server compares every collector's clock with its own at each heartbeat and warns in the device list when they differ by more than two minutes, but it does not shift timestamps; a badly skewed clock places that device's events next to the wrong quota samples.
 - While a collector is offline, its events are missing from the server and the windows they belong to are marked provisional; their shares settle once it catches up.
-- API-equivalent prices of uploaded events are recomputed with the server's `config/pricing.json`, so keep that file current on the server. Local events are repriced only when their logs are re-indexed.
+- API-equivalent prices of uploaded events are recomputed with the server's prices. Usage that already has a price keeps it until its logs are re-indexed, even if the price list changes.
 - Claude Code makes some background requests (title generation, summaries) that are not written to transcripts; the CLI's own cost figure includes them, the dashboard's does not.
-- API-equivalent prices can become outdated. Review `config/pricing.json` after model or pricing changes.
+- API-equivalent prices can become outdated. Review `config/pricing.json` after pricing changes: its entries take precedence over the downloaded list.
 
 ## Updating the CLIs safely
 
@@ -581,7 +590,7 @@ On the server, the device list in the top bar (or `GET /api/devices?provider=cod
 
 ### A model has no estimated price
 
-Add an entry or alias to `config/pricing.json`, then restart the backend. Keep the price date current.
+New models usually get one within a day, when the price list is next downloaded. If a model stays without one (it is not on the public list, or `PRICE_UPDATES` is off), add an entry or alias to `config/pricing.json`, then restart the backend; usage already stored is priced on the first scan.
 
 ### The browser shows "does not answer to the host name"
 

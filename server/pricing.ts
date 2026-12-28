@@ -38,6 +38,19 @@ interface PricingConfig {
 }
 
 let cachedConfig: PricingConfig | null = null;
+/** Prices from the downloaded list (see priceFeed.ts), by normalized model name. */
+let downloaded = new Map<string, ModelPricing>();
+
+export function setDownloadedPricing(models: ModelPricing[]): void {
+  downloaded = new Map(models.map((model) => [normalizeModelName(model.id), model]));
+}
+
+/** Every price in use: the configuration first, then downloaded models it does not list. */
+export function effectivePricing(): PricingConfig {
+  const config = loadPricingConfig();
+  const configured = (model: ModelPricing) => findConfiguredPricing(normalizeModelName(model.id)) !== null;
+  return { ...config, models: [...config.models, ...[...downloaded.values()].filter((model) => !configured(model))] };
+}
 
 export function loadPricingConfig(): PricingConfig {
   if (cachedConfig) return cachedConfig;
@@ -76,9 +89,18 @@ function selectPricingRate(pricing: ModelPricing, observedAt?: number): PricingR
  * (`-mini`, `-pro`, `-5`, ...) names a different model with its own price.
  */
 const SNAPSHOT_SUFFIX = /^-(?:\d{4}-\d{2}-\d{2}|\d{8})$/;
+const TRAILING_SNAPSHOT = /-(?:\d{4}-\d{2}-\d{2}|\d{8})$/;
 
+/** `config/pricing.json` wins; models it does not know use the downloaded price list. */
 export function findPricing(model: string): ModelPricing | null {
   const normalized = normalizeModelName(model);
+  return findConfiguredPricing(normalized)
+    ?? downloaded.get(normalized)
+    ?? downloaded.get(normalized.replace(TRAILING_SNAPSHOT, ''))
+    ?? null;
+}
+
+function findConfiguredPricing(normalized: string): ModelPricing | null {
   const config = loadPricingConfig();
 
   const exact = config.models.find((entry) =>

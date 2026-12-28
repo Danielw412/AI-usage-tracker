@@ -389,6 +389,9 @@ export function createSessionScanner(options: SessionScannerOptions): SessionSca
         requestedFiles.clear();
         const startedAt = Math.floor(Date.now() / 1000);
         const result = await scanAllSessions(store, source);
+        // Covers prices added to config/pricing.json while the tracker was
+        // stopped, and usage read just as a new price list arrived.
+        store.repriceUnpriced();
         lastFull = startedAt;
         ensureWatcher();
         options.onScanned?.(result, 'full');
