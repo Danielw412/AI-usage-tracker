@@ -12,6 +12,7 @@ import './claude/messageText.test.js';
 import './claude/sessionLogs.test.js';
 import './claude/credentials.test.js';
 import './claude/tokenRefresh.test.js';
+import './claude/routerUsage.test.js';
 import './db.test.js';
 import './migration.test.js';
 import './incremental.test.js';

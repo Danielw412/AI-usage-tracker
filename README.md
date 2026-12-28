@@ -297,7 +297,10 @@ Copy `.env.example` to `.env`. Supported values:
 | `CLAUDE_CONFIG_DIR` | `~/.claude` | Folder Claude Code stores its transcripts, sessions, and credentials in. |
 | `CLAUDE_CODE_OAUTH_TOKEN` | unset | Long-lived token from `claude setup-token`; otherwise the stored sign-in is used. |
 | `CLAUDE_REFRESH_COMMAND` | unset | Opt-in command run when Claude Code's sign-in token has expired, to make Claude Code renew it. Runs through the system shell at most every 30 minutes with a 60 s timeout; its output is discarded. Never runs when signed out. |
-| `CLAUDE_USAGE_POLL_MS` | `120000` | Claude usage endpoint polling interval. |
+| `CLAUDE_USAGE_ROUTER_URL` | unset | Read Claude quota through a CLIProxyAPI router (or a fork) at this address instead of this machine's sign-in. See [Claude through a router](#claude-through-a-router). |
+| `CLAUDE_USAGE_ROUTER_KEY` | unset | The router's management key. Required with `CLAUDE_USAGE_ROUTER_URL`. |
+| `CLAUDE_USAGE_ROUTER_ACCOUNT` | unset | Email or file name of the Claude account to follow; required when the router has several. |
+| `CLAUDE_USAGE_POLL_MS` | `120000` | Claude usage endpoint polling interval; at least 5 minutes through a router. |
 | `CLAUDE_SESSION_SCAN_MS` | `SESSION_SCAN_MS` | Claude transcript scan interval. |
 | `DEMO_MODE` | `false` | Use generated sample data. |
 | `PORT` | `8893` | Backend and production-web port (1-65535; anything else is a configuration error). |
@@ -336,6 +339,7 @@ ai-usage-tracker/
 │  │  ├─ normalize.ts           Usage endpoint and account payloads -> dashboard windows
 │  │  ├─ paths.ts               Where Claude Code keeps its files
 │  │  ├─ provider.ts            Claude Code polling, scanning, and overview assembly
+│  │  ├─ routerUsage.ts         Quota through a CLIProxyAPI router's Claude account
 │  │  ├─ sessionLogs.ts         Transcript parser (tokens, prompts, subagents, titles)
 │  │  ├─ tokenRefresh.ts        Opt-in CLAUDE_REFRESH_COMMAND runner and sign-in messages
 │  │  └─ usageApi.ts            The endpoint behind /usage
@@ -409,6 +413,20 @@ The React app, the projections, the attribution engine, and the charts are provi
 It also listens for `account/rateLimits/updated` and immediately refreshes the full snapshot. Windows are identified by `windowDurationMins` (approximately `300` minutes → 5-hour, approximately `10080` → 7-day), not by their position in the response. When the 5-hour window is missing, the application does not invent a value.
 
 **Claude Code.** The backend reads the OAuth sign-in Claude Code stored (`<CLAUDE_CONFIG_DIR>/.credentials.json`, the macOS keychain, or `CLAUDE_CODE_OAUTH_TOKEN`) and calls `https://api.anthropic.com/api/oauth/usage`, the endpoint that powers Claude Code's `/usage` screen. The response's `five_hour` and `seven_day` blocks become the two main windows; every `weekly_scoped` entry (for example a separate weekly cap for one model family) appears as an extra window card. The token is only held in memory and only sent to that endpoint. If it has expired, the dashboard says so and waits for Claude Code to refresh it on its next run; it never refreshes tokens itself.
+
+#### Claude through a router
+
+If your agents reach Claude through [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) or a fork of it, the router holds the Claude sign-in. The one on this machine is then unused and eventually expires: chats and tokens keep arriving, but the dashboard says Claude Code is signed out and shows no quota. Point the tracker at the router instead, on the machine that polls quota:
+
+```dotenv
+CLAUDE_USAGE_ROUTER_URL=http://127.0.0.1:8317
+CLAUDE_USAGE_ROUTER_KEY=<the router's management key>
+# CLAUDE_USAGE_ROUTER_ACCOUNT=me@example.com   # only if the router has several Claude accounts
+```
+
+The tracker asks the router to call the same usage endpoint with the account's credential, which stays in the router. It follows one account, because usage events do not record which account paid for them; if the router spreads chats over several, their shares of the quota are only approximate. The quota history belongs to that account, so a router that uses the account this machine was signed in to continues the existing charts. The management key gives full control of the router: keep it on this one machine, and use `https://` unless the router is on the same machine or a private network. After a wrong key the tracker stops asking until it is restarted, because the router locks an address out after five.
+
+#### Free samples
 
 Two more Claude sources fill gaps for free:
 
@@ -568,7 +586,7 @@ If the error says the tracker is not allowed to launch `codex` (`spawn EPERM`), 
 
 ### Dashboard says the Claude Code sign-in was not found, signed out, or expired
 
-The dashboard tells three problems apart. **Sign-in not found** means Claude Code has never signed in on this machine. **Signed out** means the sign-in was cleared, for example after `claude auth logout`. For both, run `claude` and sign in (or `claude auth login`). **Token expired** means the sign-in is still there but its short-lived token ran out; start `claude` in a terminal and it renews the stored sign-in on launch. On a machine that sits unused, you can set `CLAUDE_REFRESH_COMMAND` to a command that makes Claude Code renew its stored sign-in. The tracker runs it only for an expired token, at most every 30 minutes, then reads the credentials again. Pick a command that doesn't send a prompt if you want to avoid using quota, and check that it works by confirming the dashboard reconnects after it runs. The tracker never runs a login for you. If Claude Code lives somewhere other than `~/.claude`, set `CLAUDE_CONFIG_DIR`. On macOS the credentials are read from the keychain entry `Claude Code-credentials`.
+If your agents reach Claude through a router, this machine's sign-in is not the one they use: see [Claude through a router](#claude-through-a-router). Otherwise, the dashboard tells three problems apart. **Sign-in not found** means Claude Code has never signed in on this machine. **Signed out** means the sign-in was cleared, for example after `claude auth logout`. For both, run `claude` and sign in (or `claude auth login`). **Token expired** means the sign-in is still there but its short-lived token ran out; start `claude` in a terminal and it renews the stored sign-in on launch. On a machine that sits unused, you can set `CLAUDE_REFRESH_COMMAND` to a command that makes Claude Code renew its stored sign-in. The tracker runs it only for an expired token, at most every 30 minutes, then reads the credentials again. Pick a command that doesn't send a prompt if you want to avoid using quota, and check that it works by confirming the dashboard reconnects after it runs. The tracker never runs a login for you. If Claude Code lives somewhere other than `~/.claude`, set `CLAUDE_CONFIG_DIR`. On macOS the credentials are read from the keychain entry `Claude Code-credentials`.
 
 ### Claude usage shows an old sample
 

@@ -8,9 +8,11 @@ import {
   normalizeCachedUtilization,
   normalizeClaudeAccount,
   normalizeClaudeUsage,
+  planLabelFromTier,
   type ClaudeAccountInfo,
   type ClaudeUsageSnapshot
 } from './normalize.js';
+import type { RouterUsageSource } from './routerUsage.js';
 import { claudeLegacyPartId, claudeSessionSource } from './sessionLogs.js';
 import { claudeSignInMessage, createTokenRefresher } from './tokenRefresh.js';
 import { ClaudeUsageError, fetchClaudeUsage } from './usageApi.js';
@@ -42,6 +44,8 @@ export interface ClaudeProviderConfig {
    * to `CLAUDE_REFRESH_COMMAND`. Unset or blank keeps the feature off.
    */
   refreshCommand?: string | null;
+  /** Read quota through a router's Claude account instead of the sign-in on this machine. */
+  router?: RouterUsageSource | null;
 }
 
 const HISTORY_KEYS = { fiveHour: [CLAUDE_FIVE_HOUR_KEY], sevenDay: [CLAUDE_SEVEN_DAY_KEY] };
@@ -51,6 +55,8 @@ const CACHED_UTILIZATION_META = 'claude_cached_utilization_at';
 const COPIES_CLEANED_META = 'claude_copies_cleaned';
 const MIN_BACKOFF_MS = 5 * 60_000;
 const MAX_BACKOFF_MS = 30 * 60_000;
+/** A router polls the same account for its own scheduling, and other tools may too. */
+const ROUTER_MIN_POLL_MS = 5 * 60_000;
 /** A stale current window is still shown, but its age is called out. */
 const STALE_AFTER_SECONDS = 15 * 60;
 
@@ -77,6 +83,8 @@ export function createClaudeProvider(config: ClaudeProviderConfig): Provider {
   });
   const statuslineFile =
     config.statuslineSampleFile ?? path.join(runtime.dataDir, 'claude-rate-limit-samples.jsonl');
+  const router = config.router ?? null;
+  const usagePollMs = router ? Math.max(config.usagePollMs, ROUTER_MIN_POLL_MS) : config.usagePollMs;
   const scanner = createSessionScanner({
     store,
     source: claudeSessionSource(),
@@ -150,9 +158,64 @@ export function createClaudeProvider(config: ClaudeProviderConfig): Provider {
     }
   }
 
+  /** One request to the usage endpoint, stored on success and reported on failure. */
+  async function pollUsage(force: boolean, read: () => Promise<unknown>): Promise<void> {
+    if (!force && Date.now() < backoffUntil) return;
+    try {
+      const payload = await read();
+      const observedAt = Math.floor(Date.now() / 1000);
+      const normalized = normalizeClaudeUsage(payload, observedAt);
+      if (!normalized.fiveHour && !normalized.sevenDay) {
+        throw new ClaudeUsageError('Claude usage endpoint returned no windows', 0, null);
+      }
+      storeSnapshot(normalized);
+      snapshot = normalized;
+      otherKeys = normalized.other.map((window) => window.key);
+      connected = true;
+      connectionError = null;
+      backoffMs = MIN_BACKOFF_MS;
+      backoffUntil = 0;
+    } catch (error) {
+      connected = false;
+      if (error instanceof ClaudeUsageError && error.status === 429) {
+        const wait = Math.min(MAX_BACKOFF_MS, Math.max(error.retryAfterMs ?? 0, backoffMs));
+        backoffUntil = Date.now() + wait;
+        backoffMs = Math.min(MAX_BACKOFF_MS, backoffMs * 2);
+        connectionError = `${error.message}; retrying in ${minutes(wait)}.`;
+      } else {
+        connectionError = (error as Error).message;
+      }
+      if (debugEnabled()) console.warn('Claude usage refresh failed:', connectionError);
+    }
+  }
+
+  async function refreshFromRouter(source: RouterUsageSource, force: boolean): Promise<void> {
+    await pollUsage(force, async () => {
+      const reading = await source.read();
+      // The history follows the router's account, whoever is signed in here.
+      store.setAccount(accountKeyFor('claude', reading.accountId));
+      account = {
+        planType: planLabelFromTier(reading.rateLimitTier, null, reading.organizationType),
+        organizationType: reading.organizationType,
+        rateLimitTier: reading.rateLimitTier,
+        email: null
+      };
+      authType = 'router';
+      return reading.usage;
+    });
+    // Samples Claude Code left on this machine only count if they are about the same account.
+    const configJson = await readClaudeConfigJson();
+    const localAccount = accountKeyFor('claude', claudeAccountId(configJson));
+    if (localAccount !== null && localAccount === store.currentAccount()) await ingestLocalSamples(configJson);
+  }
+
   async function refreshUsage(force = false): Promise<void> {
     if (usageRefreshInProgress) return usageRefreshInProgress;
     usageRefreshInProgress = (async () => {
+      if (router && runtime.pollAccount) {
+        await refreshFromRouter(router, force);
+        return;
+      }
       const configJson = await readClaudeConfigJson();
       // Tag quota samples with the signed-in account, so a switch starts a separate history.
       store.setAccount(accountKeyFor('claude', claudeAccountId(configJson)));
@@ -175,35 +238,7 @@ export function createClaudeProvider(config: ClaudeProviderConfig): Provider {
         connectionError = claudeSignInMessage(status, tokenRefresher);
         return;
       }
-      const now = Date.now();
-      if (!force && now < backoffUntil) return;
-
-      try {
-        const payload = await fetchClaudeUsage(credentials.accessToken);
-        const observedAt = Math.floor(Date.now() / 1000);
-        const normalized = normalizeClaudeUsage(payload, observedAt);
-        if (!normalized.fiveHour && !normalized.sevenDay) {
-          throw new ClaudeUsageError('Claude usage endpoint returned no windows', 0, null);
-        }
-        storeSnapshot(normalized);
-        snapshot = normalized;
-        otherKeys = normalized.other.map((window) => window.key);
-        connected = true;
-        connectionError = null;
-        backoffMs = MIN_BACKOFF_MS;
-        backoffUntil = 0;
-      } catch (error) {
-        connected = false;
-        if (error instanceof ClaudeUsageError && error.status === 429) {
-          const wait = Math.min(MAX_BACKOFF_MS, Math.max(error.retryAfterMs ?? 0, backoffMs));
-          backoffUntil = Date.now() + wait;
-          backoffMs = Math.min(MAX_BACKOFF_MS, backoffMs * 2);
-          connectionError = `${error.message}; retrying in ${minutes(wait)}.`;
-        } else {
-          connectionError = (error as Error).message;
-        }
-        if (debugEnabled()) console.warn('Claude usage refresh failed:', connectionError);
-      }
+      await pollUsage(force, () => fetchClaudeUsage(credentials.accessToken));
     })().finally(() => {
       usageRefreshInProgress = null;
     });
@@ -313,7 +348,7 @@ export function createClaudeProvider(config: ClaudeProviderConfig): Provider {
       void refreshUsage(true);
       void refreshSessions();
       timers.push(
-        setInterval(() => void refreshUsage(false), config.usagePollMs),
+        setInterval(() => void refreshUsage(false), usagePollMs),
         setInterval(() => void refreshSessions(), config.sessionScanMs)
       );
       for (const timer of timers) timer.unref();
