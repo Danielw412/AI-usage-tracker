@@ -161,6 +161,9 @@ export function createTokenRefresher(options: TokenRefresherOptions = {}): Token
   };
 }
 
+const ROUTER_HINT =
+  ' If your agents reach Claude through a CLIProxyAPI router, set CLAUDE_USAGE_ROUTER_URL to read its usage instead.';
+
 function minutesUntil(ms: number): string {
   return `${Math.max(1, Math.ceil(ms / 60_000))} min`;
 }
@@ -172,10 +175,10 @@ export function claudeSignInMessage(
   nowMs = Date.now()
 ): string {
   if (status.state === 'missing') {
-    return 'Claude Code sign-in not found. Run `claude` and sign in (or `claude auth login`), then refresh.';
+    return `Claude Code sign-in not found. Run \`claude\` and sign in (or \`claude auth login\`), then refresh.${ROUTER_HINT}`;
   }
   if (status.state === 'signed-out') {
-    return 'Claude Code is signed out on this machine. Run `claude` and sign in again (or `claude auth login`), then refresh.';
+    return `Claude Code is signed out on this machine. Run \`claude\` and sign in again (or \`claude auth login\`), then refresh.${ROUTER_HINT}`;
   }
   if (status.state === 'ok') return '';
 

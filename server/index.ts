@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { createClaudeProvider } from './claude/provider.js';
+import { createRouterUsageSource } from './claude/routerUsage.js';
 import { createCodexProvider } from './codex/provider.js';
 import { ConfigError, flagEnv, loadTrackerConfig, type TrackerConfig } from './config.js';
 import { demoDevices, demoOverview, demoWindowDetail, demoWindows } from './demo.js';
@@ -113,6 +114,7 @@ providers = {
     enabled: flagEnv(process.env, 'CLAUDE_CODE', true),
     usagePollMs: numberEnv('CLAUDE_USAGE_POLL_MS', 120_000),
     sessionScanMs: numberEnv('CLAUDE_SESSION_SCAN_MS', numberEnv('SESSION_SCAN_MS', 120_000)),
+    router: config.claudeRouter ? createRouterUsageSource(config.claudeRouter) : null,
     runtime
   })
 };

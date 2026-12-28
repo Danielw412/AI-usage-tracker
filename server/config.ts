@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import type { ClaudeRouterSettings } from './claude/routerUsage.js';
 import { parseAllowedHosts } from './security.js';
 import type { TrackerRole } from './types.js';
 
@@ -69,6 +70,8 @@ export interface TrackerConfig {
   quotaPolling: boolean;
   /** Download prices for models `config/pricing.json` does not list. */
   priceUpdates: boolean;
+  /** Read Claude quota through a CLIProxyAPI router instead of this machine's sign-in. */
+  claudeRouter: ClaudeRouterSettings | null;
   network: NetworkSettings;
   sync: SyncSettings;
 }
@@ -121,19 +124,30 @@ function readIdentity(file: string): DeviceIdentityFile | null {
   }
 }
 
-function normalizeUrl(value: string | undefined): string | null {
+function normalizeUrl(name: string, value: string | undefined): string | null {
   const trimmed = value?.trim();
   if (!trimmed) return null;
   let url: URL;
   try {
     url = new URL(trimmed);
   } catch {
-    throw new ConfigError(`CENTRAL_URL is not a valid URL: "${trimmed}".`);
+    throw new ConfigError(`${name} is not a valid URL: "${trimmed}".`);
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-    throw new ConfigError(`CENTRAL_URL must start with http:// or https:// (got "${trimmed}").`);
+    throw new ConfigError(`${name} must start with http:// or https:// (got "${trimmed}").`);
   }
   return url.toString().replace(/\/+$/, '');
+}
+
+function parseClaudeRouter(env: NodeJS.ProcessEnv): ClaudeRouterSettings | null {
+  // The address of the router's web panel is easy to paste by accident.
+  const url = normalizeUrl('CLAUDE_USAGE_ROUTER_URL', env.CLAUDE_USAGE_ROUTER_URL)?.replace(/\/management\.html$/i, '');
+  const key = env.CLAUDE_USAGE_ROUTER_KEY?.trim();
+  if (!url && !key) return null;
+  if (!url || !key) {
+    throw new ConfigError('CLAUDE_USAGE_ROUTER_URL and CLAUDE_USAGE_ROUTER_KEY only work together; set both or neither.');
+  }
+  return { url, key, account: env.CLAUDE_USAGE_ROUTER_ACCOUNT?.trim() || null };
 }
 
 function parsePort(value: string | undefined): number {
@@ -189,7 +203,7 @@ export function loadTrackerConfig(env: NodeJS.ProcessEnv = process.env): Tracker
   }
 
   const secret = env.SYNC_SECRET?.trim() || null;
-  const centralUrl = normalizeUrl(env.CENTRAL_URL);
+  const centralUrl = normalizeUrl('CENTRAL_URL', env.CENTRAL_URL);
   if (role === 'server' && !secret) {
     throw new ConfigError('TRACKER_ROLE=server needs SYNC_SECRET so collectors can authenticate.');
   }
@@ -208,6 +222,7 @@ export function loadTrackerConfig(env: NodeJS.ProcessEnv = process.env): Tracker
     quotaPolling: flagEnv(env, 'QUOTA_POLLING', role !== 'collector'),
     // The server prices everything collectors send, so they need no list of their own.
     priceUpdates: flagEnv(env, 'PRICE_UPDATES', role !== 'collector'),
+    claudeRouter: parseClaudeRouter(env),
     network: {
       port: parsePort(env.PORT),
       host: env.HOST?.trim() || '127.0.0.1',

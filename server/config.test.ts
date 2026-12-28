@@ -80,3 +80,23 @@ test('model prices are downloaded everywhere but on collectors, unless told othe
     removeDir(directory);
   }
 });
+
+test('the Claude usage router needs an address and a key', () => {
+  const directory = tempDir('config-router');
+  const load = (env: Record<string, string>) => loadTrackerConfig({ DATA_DIR: directory, ...env }).claudeRouter;
+  try {
+    assert.equal(load({}), null);
+    assert.deepEqual(load({ CLAUDE_USAGE_ROUTER_URL: 'http://127.0.0.1:8317/', CLAUDE_USAGE_ROUTER_KEY: ' key ' }), {
+      url: 'http://127.0.0.1:8317', key: 'key', account: null
+    });
+    assert.deepEqual(
+      load({ CLAUDE_USAGE_ROUTER_URL: 'https://hub.example/proxy/management.html', CLAUDE_USAGE_ROUTER_KEY: 'key', CLAUDE_USAGE_ROUTER_ACCOUNT: 'me@example.com' }),
+      { url: 'https://hub.example/proxy', key: 'key', account: 'me@example.com' }
+    );
+    assert.throws(() => load({ CLAUDE_USAGE_ROUTER_URL: 'http://127.0.0.1:8317' }), /only work together/);
+    assert.throws(() => load({ CLAUDE_USAGE_ROUTER_KEY: 'key' }), /only work together/);
+    assert.throws(() => load({ CLAUDE_USAGE_ROUTER_URL: '127.0.0.1:8317', CLAUDE_USAGE_ROUTER_KEY: 'key' }), /CLAUDE_USAGE_ROUTER_URL/);
+  } finally {
+    removeDir(directory);
+  }
+});

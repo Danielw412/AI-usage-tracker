@@ -4,7 +4,7 @@
  * normalized in `normalize.ts`.
  */
 export const CLAUDE_USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
-const OAUTH_BETA_HEADER = 'oauth-2025-04-20';
+export const OAUTH_BETA_HEADER = 'oauth-2025-04-20';
 
 export class ClaudeUsageError extends Error {
   readonly status: number;
@@ -18,7 +18,7 @@ export class ClaudeUsageError extends Error {
   }
 }
 
-function parseRetryAfter(value: string | null): number | null {
+export function parseRetryAfter(value: string | null): number | null {
   if (!value) return null;
   const seconds = Number(value);
   if (Number.isFinite(seconds)) return Math.max(0, seconds) * 1000;
