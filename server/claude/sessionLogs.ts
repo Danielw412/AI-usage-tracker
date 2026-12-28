@@ -29,8 +29,8 @@ type JsonRecord = Record<string, unknown>;
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** Bump when parsing changes so every transcript is indexed again. */
-// 5: re-price Opus 5.5, Fable 5.2 and Sonnet 5.5, which used to borrow older models' prices.
-export const CLAUDE_PARSER_VERSION = '5';
+// 6: identify a response by its API message id alone, so a session copied into another one counts once.
+export const CLAUDE_PARSER_VERSION = '6';
 
 function isRecord(value: unknown): value is JsonRecord {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -396,9 +396,10 @@ class PartAccumulator {
     const events = this.events.map(({ messageId, ...event }) => ({
       ...event,
       threadId,
-      // The API message id is unique, so the same response keeps one id on
-      // every device and in every copy of the transcript.
-      eventKey: crypto.createHash('sha1').update(`claude:${threadId}:${messageId}`).digest('hex')
+      // The API message id is unique, so the same response keeps one id on every
+      // device and in every copy of the transcript. The thread is left out on
+      // purpose: continuing or forking a session copies its messages into a new one.
+      eventKey: crypto.createHash('sha1').update(`claude:${messageId}`).digest('hex')
     }));
     const prompts = this.prompts.map(({ metric, line }) => ({
       ...metric,
@@ -809,12 +810,32 @@ export async function listClaudeTranscripts(root = claudeProjectsDir()): Promise
   );
 }
 
+/**
+ * Oldest file first: the first chat to report a message owns it, and that
+ * should be the original rather than a session that was continued from it.
+ */
+async function oldestFirst(files: string[]): Promise<string[]> {
+  const created = new Map(await Promise.all(files.map(async (file): Promise<[string, number]> => {
+    try {
+      const stat = await fs.promises.stat(file);
+      // Some file systems do not record a creation time.
+      return [file, stat.birthtimeMs || stat.mtimeMs];
+    } catch {
+      return [file, Number.POSITIVE_INFINITY];
+    }
+  })));
+  return [...files].sort((a, b) => {
+    const [first, second] = [created.get(a)!, created.get(b)!];
+    return first === second ? a.localeCompare(b) : first < second ? -1 : 1;
+  });
+}
+
 /** Transcripts under `<CLAUDE_CONFIG_DIR>/projects`. */
 export function claudeSessionSource(root = claudeProjectsDir()): SessionSource {
   return {
     label: 'Claude Code',
     parserVersion: CLAUDE_PARSER_VERSION,
-    listFiles: () => listClaudeTranscripts(root),
+    listFiles: async () => oldestFirst(await listClaudeTranscripts(root)),
     watchRoots: () => [root],
     accepts: (file) => {
       if (!file.endsWith('.jsonl')) return false;

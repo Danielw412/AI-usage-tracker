@@ -199,6 +199,18 @@ const SYNC_TABLES = `
   );
   CREATE INDEX IF NOT EXISTS idx_sync_outbox_part ON sync_outbox(part_id);
 
+  -- Events another chat already owns: Claude Code copies earlier messages into
+  -- the new transcript when a session is continued or forked. They count once,
+  -- for the owner; if the owner goes away the next holder takes them over.
+  CREATE TABLE IF NOT EXISTS event_copies (
+    event_key TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    part_id TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY (event_key, device_id, part_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_event_copies_part ON event_copies(part_id);
+
   -- Derived, recomputable per-bank quota attribution. Any write that touches
   -- events inside [bank_start, bank_end] deletes the affected rows.
   CREATE TABLE IF NOT EXISTS window_attribution (

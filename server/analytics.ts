@@ -414,6 +414,10 @@ export function estimateModelEfficiencyForHistory(
 ): ModelEfficiency[] {
   const totals = new Map<string, EfficiencyAccumulator>();
   const sortedEvents = [...events].sort((a, b) => a.observedAt - b.observedAt);
+  // A continued Claude session repeats the runs of the one it was copied from.
+  const distinctRuns = [...new Map(
+    runs.map((run) => [`${run.startedAt}|${run.completedAt}|${run.primaryModel}`, run])
+  ).values()];
   const costPerToken = fallbackCostPerToken(sortedEvents);
 
   for (const bank of bankRanges(history, durationMins, now)) {
@@ -441,7 +445,7 @@ export function estimateModelEfficiencyForHistory(
         accumulator.tokens += event.totalTokens;
         accumulator.estimatedApiCostUsd += event.estimatedApiCostUsd ?? 0;
       }
-      for (const run of runs) {
+      for (const run of distinctRuns) {
         if (run.primaryModel !== model) continue;
         const start = Math.max(run.startedAt, bank.start);
         const end = Math.min(run.completedAt, bank.end);

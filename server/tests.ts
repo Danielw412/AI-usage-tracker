@@ -14,6 +14,7 @@ import './claude/tokenRefresh.test.js';
 import './db.test.js';
 import './migration.test.js';
 import './incremental.test.js';
+import './copies.test.js';
 import './windows.test.js';
 import './sync.test.js';
 import './config.test.js';
