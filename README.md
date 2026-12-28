@@ -26,7 +26,7 @@ For whichever provider is selected:
 
 ## Requirements
 
-- Node.js 22.5 or newer.
+- Node.js 22.5 or newer (22.15 or newer to read Codex sessions that Codex has compressed).
 - For Codex: the current Codex CLI installed and available as `codex` in your terminal, with a working login (normally ChatGPT-managed authentication).
 - For Claude Code: the Claude Code CLI installed and signed in with a claude.ai subscription (Pro, Max, Team, or Enterprise). Usage limits are a subscription feature; API-key sign-ins have no windows to show.
 
@@ -360,6 +360,7 @@ ai-usage-tracker/
 │  ├─ sessionScan.ts            Incremental and change-driven indexing shared by both parsers
 │  ├─ sessionWatch.ts           File-system notifications for session folders
 │  ├─ threadUsage.ts            Quota attribution engine
+│  ├─ zstd.ts                   Reads the rollouts Codex compresses
 │  ├─ windows.ts                Current and past windows: per-window attribution across devices
 │  └─ types.ts                  Shared data types
 ├─ src/
@@ -438,7 +439,7 @@ Quota windows belong to the signed-in account. The tracker reads which account t
 
 ### Thread tokens and models
 
-**Codex.** The session scanner reads JSONL files under `~/.codex/sessions` and `~/.codex/archived_sessions`. It looks for incremental token-usage events, model metadata, timestamps, working directory, thread ID, source, user prompts, task start/completion events, and the rate-limit snapshot embedded in every token event. Codex sometimes logs the same token event twice (its running totals have not moved) and, after a compaction, one that only gives the new context size; neither is a request, so neither is counted. This parser is isolated in `server/sessionLogs.ts` because local log formats can change.
+**Codex.** The session scanner reads the rollout logs (JSONL) under `~/.codex/sessions` and `~/.codex/archived_sessions`. It looks for incremental token-usage events, model metadata, timestamps, working directory, thread ID, source, user prompts, task start/completion events, and the rate-limit snapshot embedded in every token event. Rollouts Codex has compressed (`.jsonl.zst`) are read the same way; that needs Node.js 22.15 or newer. Codex sometimes logs the same token event twice (its running totals have not moved) and, after a compaction, one that only gives the new context size; neither is a request, so neither is counted. This parser is isolated in `server/sessionLogs.ts` because local log formats can change.
 
 Codex chat names come from three places, in order of preference: the `name` column of the Codex desktop state database (`state_5.sqlite`), the `name` field returned by App Server `thread/list`, and finally a label built from the thread's source with the cleaned first prompt shown underneath. The raw first prompt is never used as a chat name. Each chat is grouped with its auto-review (guardian) sessions; review tokens are shown as overhead.
 
