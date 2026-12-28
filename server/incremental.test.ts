@@ -117,6 +117,33 @@ test('a growing Codex rollout indexed incrementally matches a full parse, includ
   }
 });
 
+test('a token_count repeated after the last scan is still recognised when parsing resumes', async () => {
+  const directory = tempDir('incremental-repeat');
+  const target = store(directory, 'store');
+  try {
+    const home = path.join(directory, 'codex');
+    const source = codexSessionSource(home);
+    const file = path.join(home, 'sessions', 'rollout-2026-09-20T10-30-00-repeat.jsonl');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const start = baseTime(1);
+    const usage = { input_tokens: 800, cached_input_tokens: 300, output_tokens: 50, total_tokens: 850 };
+    const count = (at: number) => ({
+      timestamp: iso(at),
+      type: 'event_msg',
+      payload: { type: 'token_count', info: { last_token_usage: usage, total_token_usage: usage } }
+    });
+    fs.writeFileSync(file, `${lines([...codexHeader(start, 'thread-repeat'), count(start + 5)])}\n`);
+    await indexSessionFile(target, source, file);
+    fs.appendFileSync(file, `${lines([count(start + 60)])}\n`);
+    assert.equal(await indexSessionFile(target, source, file), 'incremental');
+    assert.equal(snapshot(target).events.length, 1);
+    assert.equal(target.getTokenTotals().totalTokens, 850);
+  } finally {
+    target.close();
+    removeDir(directory);
+  }
+});
+
 test('a truncated or replaced rollout, or a new parser version, is parsed again from the start', async () => {
   const directory = tempDir('incremental-replaced');
   const target = store(directory, 'store');
