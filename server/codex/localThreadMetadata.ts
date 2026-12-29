@@ -78,87 +78,149 @@ export function classifyThreadSource(
   return { source: rawSource ? 'unknown' : 'unknown', sourceLabel: label };
 }
 
-export function readLocalThreadMetadata(): LocalThreadMetadata[] {
-  const codexHome = path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'));
-  const statePath = path.join(codexHome, 'state_5.sqlite');
-  if (!fs.existsSync(statePath)) return [];
-
+/** One native read-only connection/cache per provider, closed with that provider. */
+export function createLocalThreadMetadataReader(): {
+  read(): LocalThreadMetadata[];
+  close(): void;
+} {
   let database: DatabaseSync | null = null;
-  try {
-    database = new DatabaseSync(statePath, { readOnly: true });
-    const tables = new Set(
-      (database.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as SqliteRow[])
-        .map((row) => (typeof row.name === 'string' ? row.name : null))
-        .filter((name): name is string => name !== null)
-    );
-    if (!tables.has('threads')) return [];
+  let identity: string | null = null;
+  let previousSize = 0;
+  let version: number | null = null;
+  let cached: LocalThreadMetadata[] = [];
 
-    const columns = new Set(
-      (database.prepare('PRAGMA table_info(threads)').all() as SqliteRow[])
-        .map((row) => (typeof row.name === 'string' ? row.name : null))
-        .filter((name): name is string => name !== null)
-    );
-    if (!columns.has('id')) return [];
-
-    const hasProjects = tables.has('projects') && columns.has('project_id');
-    const select = [
-      't.id AS threadId',
-      columnExpression(columns, ['name'], 'generatedName'),
-      columnExpression(columns, ['title'], 'title'),
-      columnExpression(columns, ['preview'], 'preview'),
-      columnExpression(columns, ['first_user_message', 'firstUserMessage'], 'firstUserMessage'),
-      columnExpression(columns, ['source'], 'source'),
-      columnExpression(columns, ['thread_source'], 'threadSource'),
-      columnExpression(columns, ['model'], 'model'),
-      columnExpression(columns, ['reasoning_effort'], 'reasoningEffort'),
-      columnExpression(columns, ['git_branch'], 'gitBranch'),
-      columnExpression(columns, ['cwd'], 'cwd'),
-      columnExpression(columns, ['archived'], 'archived'),
-      columnExpression(
-        columns,
-        ['updated_at_ms', 'updated_at', 'recency_at_ms', 'created_at_ms', 'created_at'],
-        'updatedAtValue'
-      ),
-      hasProjects ? 'p.name AS projectName' : 'NULL AS projectName'
-    ].join(', ');
-    const rows = database.prepare(`
-      SELECT ${select}
-      FROM threads t
-      ${hasProjects ? 'LEFT JOIN projects p ON p.id = t.project_id' : ''}
-    `).all() as SqliteRow[];
-
-    return rows.flatMap((row) => {
-      const threadId = textValue(row.threadId, 200);
-      if (!threadId) return [];
-      const classified = classifyThreadSource(
-        textValue(row.source, 400),
-        textValue(row.threadSource, 200)
-      );
-      const preview =
-        textValue(row.preview, 500) ??
-        textValue(row.firstUserMessage, 500) ??
-        textValue(row.title, 500);
-      return [{
-        threadId,
-        displayName: textValue(row.generatedName),
-        preview,
-        updatedAt: timestampSeconds(row.updatedAtValue),
-        source: classified.source,
-        sourceLabel: classified.sourceLabel,
-        model: textValue(row.model, 100),
-        reasoningEffort: textValue(row.reasoningEffort, 40),
-        gitBranch: textValue(row.gitBranch, 200),
-        projectName: textValue(row.projectName, 200),
-        cwd: textValue(row.cwd, 500),
-        archived: row.archived === 1 || row.archived === true
-      }];
-    });
-  } catch (error) {
-    if (process.env.DEBUG_CODEX_DASHBOARD === 'true') {
-      console.warn('Could not read Codex desktop thread metadata:', (error as Error).message);
-    }
-    return [];
-  } finally {
+  function close(): void {
     database?.close();
+    database = null;
+    identity = null;
+    previousSize = 0;
+    version = null;
+    cached = [];
   }
+
+  function read(): LocalThreadMetadata[] {
+    const codexHome = path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'));
+    const statePath = path.join(codexHome, 'state_5.sqlite');
+    try {
+      const stat = fs.statSync(statePath);
+      const currentIdentity = `${statePath}:${stat.dev}:${stat.ino}`;
+      if (identity !== currentIdentity || stat.size < previousSize) close();
+      if (!database) {
+        database = new DatabaseSync(statePath, { readOnly: true });
+        identity = currentIdentity;
+      }
+      previousSize = stat.size;
+      // SQLite's connection-local data_version detects commits from any other
+      // connection, including metadata edits that do not bump updated_at. Check
+      // before reading: a commit during this read must invalidate the next call.
+      const currentVersion = Number((database.prepare('PRAGMA data_version').get() as SqliteRow).data_version);
+      if (version === currentVersion) return cached;
+      database.exec('BEGIN');
+      try {
+        const rows = readThreadMetadata(database);
+        database.exec('COMMIT');
+        cached = rows;
+        version = currentVersion;
+        return cached;
+      } catch (error) {
+        database.exec('ROLLBACK');
+        throw error;
+      }
+    } catch (error) {
+      close();
+      if (process.env.DEBUG_CODEX_DASHBOARD === 'true') {
+        console.warn('Could not read Codex desktop thread metadata:', (error as Error).message);
+      }
+      return [];
+    }
+  }
+
+  return { read, close };
+}
+
+/** One-off readers retain their original lifetime; the provider reuses its reader. */
+export function readLocalThreadMetadata(): LocalThreadMetadata[] {
+  const reader = createLocalThreadMetadataReader();
+  try {
+    return reader.read();
+  } finally {
+    reader.close();
+  }
+}
+
+function readThreadMetadata(database: DatabaseSync): LocalThreadMetadata[] {
+  const tables = new Set(
+    (database.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as SqliteRow[])
+      .map((row) => (typeof row.name === 'string' ? row.name : null))
+      .filter((name): name is string => name !== null)
+  );
+  if (!tables.has('threads')) return [];
+
+  const columns = new Set(
+    (database.prepare('PRAGMA table_info(threads)').all() as SqliteRow[])
+      .map((row) => (typeof row.name === 'string' ? row.name : null))
+      .filter((name): name is string => name !== null)
+  );
+  if (!columns.has('id')) return [];
+
+  const hasProjects = tables.has('projects') && columns.has('project_id');
+  const select = [
+    't.id AS threadId',
+    columnExpression(columns, ['name'], 'generatedName'),
+    columnExpression(columns, ['preview'], 'preview'),
+    columnExpression(columns, ['source'], 'source'),
+    columnExpression(columns, ['thread_source'], 'threadSource'),
+    columnExpression(columns, ['model'], 'model'),
+    columnExpression(columns, ['reasoning_effort'], 'reasoningEffort'),
+    columnExpression(columns, ['git_branch'], 'gitBranch'),
+    columnExpression(columns, ['cwd'], 'cwd'),
+    columnExpression(columns, ['archived'], 'archived'),
+    columnExpression(
+      columns,
+      ['updated_at_ms', 'updated_at', 'recency_at_ms', 'created_at_ms', 'created_at'],
+      'updatedAtValue'
+    ),
+    hasProjects ? 'p.name AS projectName' : 'NULL AS projectName'
+  ].join(', ');
+  const rows = database.prepare(`
+    SELECT ${select}
+    FROM threads t
+    ${hasProjects ? 'LEFT JOIN projects p ON p.id = t.project_id' : ''}
+  `).all() as SqliteRow[];
+
+  // Prompt fallbacks can be megabytes. Do not load them for rows whose normal
+  // preview already supplies the display value. Retain the existing JS text
+  // normalization and fallback order, including whitespace-only previews.
+  const fallback = database.prepare(`SELECT ${[
+    columnExpression(columns, ['first_user_message', 'firstUserMessage'], 'firstUserMessage'),
+    columnExpression(columns, ['title'], 'title')
+  ].join(', ')} FROM threads t WHERE t.id = ?`);
+
+  return rows.flatMap((row) => {
+    const threadId = textValue(row.threadId, 200);
+    if (!threadId) return [];
+    const classified = classifyThreadSource(
+      textValue(row.source, 400),
+      textValue(row.threadSource, 200)
+    );
+    let preview = textValue(row.preview, 500);
+    if (preview === null) {
+      const extra = fallback.get(threadId) as SqliteRow | undefined;
+      preview = textValue(extra?.firstUserMessage, 500) ?? textValue(extra?.title, 500);
+    }
+    return [{
+      threadId,
+      displayName: textValue(row.generatedName),
+      preview,
+      updatedAt: timestampSeconds(row.updatedAtValue),
+      source: classified.source,
+      sourceLabel: classified.sourceLabel,
+      model: textValue(row.model, 100),
+      reasoningEffort: textValue(row.reasoningEffort, 40),
+      gitBranch: textValue(row.gitBranch, 200),
+      projectName: textValue(row.projectName, 200),
+      cwd: textValue(row.cwd, 500),
+      archived: row.archived === 1 || row.archived === true
+    }];
+  });
 }
